@@ -3,8 +3,9 @@
 日期：2026-11-30（Asia/Shanghai）。代码提交：`4f95a67`；分支：`codex/standalone-controller`。
 
 独立 Controller 已实现，并通过指定集群的功能验收。交付物为实际包含运行镜像缓存、
-安装入口和部署资源的 Sealos 集群镜像。当前代码只提交在本地，尚未推送；远程 CI
-发布与 CI 产出的双架构集群镜像验收尚未执行，不能把本报告作为该发布链路的成功记录。
+安装入口和部署资源的 Sealos 集群镜像。本报告记录首次本地验收快照，当时尚未推送或运行完整 CI。
+后续代码提交、CI 缺陷修复、双架构发布及 CI 产物部署结果见
+[CI 双架构补充验收](2026-11-30-ci-multiarch.md)。
 
 ## 环境与安装范围
 
@@ -17,7 +18,9 @@
 - Controller 未安装或调用 Storage Manager；原 Storage Manager 仓库没有本次工作树修改。
 - 测试策略、配额、Pod 均放在独立验收范围内；未修改已有租户配额或默认 StorageClass。
 
-## 最终交付物
+## 首次本地验收交付物
+
+以下为本地构建快照；最新 CI 发布产物见上方补充验收记录。
 
 集群镜像：`localhost/storage-autoresize-controller-cluster:validated-r4-20261130`。
 
@@ -131,7 +134,7 @@ db4b4b02cc64599be96dbb63c6cd8b60ae6f2549e4078e028e08ce8f6e4695df
 
 ## 验证边界与后续发布门槛
 
-- 本次未 push、未发布 GHCR/OSS、未合并 main；此前无代码时跳过构建的绿色 CI 不作为本次证据。
+- 首次本地验收时未 push 或发布 GHCR；后续已推送并验证 GHCR/CI，结果见补充记录。OSS 与 main 合并仍未执行。
 - 真实集群只有 amd64；arm64 只有运行镜像构建/启动检查，没有 arm64 节点或集群镜像安装验收。
 - 支持声明限于本次 Kubernetes/CSI 组合；其他 CSI 的取整、文件系统开销及刷新行为需要验收。
 - 标准 kubelet 指标没有 PVC UID 和 CSI 底层统计生成时间。24h 历史检查依赖监控保留数据；

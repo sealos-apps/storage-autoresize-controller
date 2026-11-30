@@ -2,7 +2,7 @@
 
 > Use superpowers:executing-plans; execute the approved design continuously.
 
-**Execution status:** Local implementation and designated amd64 cluster-image acceptance completed. Remote CI publication/arm64 cluster installation remain separate release gates; see `docs/delivery/2026-11-30-acceptance.md`.
+**Execution status:** Local implementation and designated amd64 cluster-image acceptance completed. Remote CI multiarch publication and CI amd64 archive installation are now verified; arm64 Kubernetes installation remains unverified. See `docs/delivery/2026-11-30-ci-multiarch.md`.
 
 **Goal:** Deliver an independent annotation-driven PVC controller, installed and verified through a Sealos cluster image in the designated test cluster.
 **Architecture:** controller-runtime coordinates native PVCs, StorageClasses and ResourceQuotas. A batch Prometheus client supplies independently paired source measurements; optimistic PVC patches persist recovery state. Deployment and scoped RBAC are rendered into the cluster image.

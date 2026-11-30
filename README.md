@@ -7,7 +7,8 @@ with optional Sealos Storage Manager integration and no custom resource definiti
 `resize.sealos.io/*` annotations 声明策略，根据文件系统剩余空间和 inode 指标，
 自动申请增加 PVC 容量。
 
-> 项目状态：独立 Controller 已实现，正在指定集群验收。公开发布镜像以已通过验收的版本记录为准。
+> 项目状态：独立 Controller 已通过指定 amd64 集群验收；CI 已发布 amd64/arm64 Sealos 集群镜像，
+> 并完成 CI amd64 产物部署。产物、摘要与支持边界见 [CI 验收记录](docs/delivery/2026-11-30-ci-multiarch.md)。
 > Storage Manager UI 和联合安装尚未实现。
 
 ## 项目目标
