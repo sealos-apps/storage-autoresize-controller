@@ -181,3 +181,91 @@ Apache-2.0 许可证、版权声明及其他要求的归属信息。
 
 - [Kubernetes PVC 扩容](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#expanding-persistent-volumes-claims)
 - [Kubernetes CSI 扩容机制](https://kubernetes-csi.github.io/docs/volume-expansion.html)
+
+## Controller implementation
+
+The standalone implementation is in `cmd/storage-autoresize-controller` and
+`internal/`. It uses native Kubernetes APIs and does not require Storage Manager,
+Encore, a webhook or CRDs. The current acceptance baseline is Kubernetes 1.28.15
+with OpenEBS LVM 1.4.0; see [environment evidence](docs/delivery/environment.md).
+
+Enable a StorageClass and set a per-PVC ceiling explicitly:
+
+```sh
+kubectl annotate storageclass <class> resize.sealos.io/enabled=true
+kubectl annotate pvc -n <namespace> <pvc> \
+  resize.sealos.io/storage_limit=100Gi \
+  resize.sealos.io/threshold=10% \
+  resize.sealos.io/inodes-threshold=10% \
+  resize.sealos.io/increase=10% \
+  resize.sealos.io/cooldown=5m
+```
+
+`threshold` and `increase` also accept positive Kubernetes quantities. Set
+`inodes-threshold=0%` when inode metrics are unavailable. At least one trigger
+must remain enabled. A complete expansion step must fit every applicable native
+ResourceQuota. The controller never increases quota or shrinks a PVC.
+
+First enablement establishes a baseline and waits for cooldown. Newly created
+PVCs also wait a default five-minute observation window. The controller records
+its state in `resize.sealos.io/state`, status in `resize.sealos.io/status` and a
+bounded explanation in `resize.sealos.io/message`. It changes storage requests
+only; CSI performs the actual expansion. Missing metrics and incomplete native
+expansions pause further requests. See the environment document for the limits
+of kubelet metric identity and filesystem capacity tolerance.
+
+### Sealos cluster image installation
+
+Install the **cluster image** built by the workflow, providing the address of a
+single-cluster Prometheus-compatible endpoint:
+
+```sh
+sealos run <storage-autoresize-controller-cluster:tag> \
+  --env METRICS_URL=http://prometheus.monitoring.svc:9090
+```
+
+The image contains the runtime image cache and standalone installation scripts.
+The host needs `kubectl`, `bash`, and Python 3; it does not need Sealos Cloud
+scripts. Default installation namespace is `storage-autoresize-system`, with two
+replicas sharing one Lease. No StorageClass/PVC is enabled by installation.
+
+Use `--env WATCH_NAMESPACES=tenant-a,tenant-b` for restricted operation: both cache
+and PVC/Quota/Event permissions are scoped to those namespaces. StorageClasses
+remain cluster-read-only. Scope changes require uninstall/reinstall to remove old
+RBAC. Incompatible overlapping installations are rejected by preflight.
+
+For non-default settings, place a JSON config on the installation host based on
+[deploy/config.example.json](deploy/config.example.json), then use
+`--env CONTROLLER_CONFIG=/absolute/path/config.json`. The configuration map is
+preserved across upgrades; explicit environment values override it. A changed
+configuration rolls out the Pods automatically. `INSTALL_NAMESPACE` must match
+`leaderNamespace` when using a custom namespace.
+
+HTTPS validates certificates. For private CAs or bearer auth, create a Secret in
+the installation namespace, set `METRICS_SECRET=<name>`, and set `metricsCAFile`
+and/or `metricsTokenFile` in the config to `/etc/metrics-auth/<secret-key>`.
+Credentials are mounted and never fetched using Secret-read RBAC. HTTP redirects
+are rejected; bearer credentials are re-read to allow rotation.
+
+Upgrade by running the next cluster image with the same installation namespace.
+Uninstall using the installed image's `ACTION=uninstall` entrypoint (or
+`sealos run <cluster-image> --env ACTION=uninstall`). This removes the controller,
+its permissions and Lease; PVCs, StorageClasses, ResourceQuotas, namespace and
+configuration map remain. User policy and already submitted requests remain.
+
+### Local verification and packaging
+
+```sh
+go mod tidy
+make verify
+make test-race
+make deploy-verify
+make prepare-cluster-image IMAGE=<exact-runtime-image:tag-or-digest>
+# On Linux, cache runtime images before building deploy/Kubefile:
+cd deploy
+sealos registry save --registry-dir=registry_amd64 --arch amd64 .
+sealos build --build-arg TARGETARCH=amd64 -f Kubefile -t <cluster-image:tag> .
+```
+
+Tests are mandatory but stay local under the repository development contract.
+New test files are ignored; inspect staged diffs explicitly before committing.

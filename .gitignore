@@ -12,3 +12,4 @@ deploy/registry_*/
 deploy/rendered/
 *.tar
 *.tar.gz
+__pycache__/
