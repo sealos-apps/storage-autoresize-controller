@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - namespace-profile-sealos-apps-amd64
+    - namespace-profile-sealos-apps-arm64

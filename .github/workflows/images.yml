@@ -1,0 +1,356 @@
+name: images
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Image tag: sha-<hex> or v<version>; empty uses the current ref.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  CONTROLLER_IMAGE: ghcr.io/${{ github.repository }}/${{ github.event.repository.name }}
+  CLUSTER_IMAGE: ghcr.io/${{ github.repository }}/${{ github.event.repository.name }}-cluster
+
+concurrency:
+  group: images-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Check build readiness and release metadata
+    runs-on: namespace-profile-sealos-apps-amd64
+    outputs:
+      ready: ${{ steps.source.outputs.ready }}
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+      is_release: ${{ steps.meta.outputs.is_release }}
+      oss_prefix: ${{ steps.meta.outputs.oss_prefix }}
+      oss_tag: ${{ steps.meta.outputs.oss_tag }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Compute image tags
+        id: meta
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          image_tag="${REQUESTED_VERSION:-}"
+          if [[ -z "$image_tag" ]]; then
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+              image_tag="$GITHUB_REF_NAME"
+            else
+              image_tag="sha-${GITHUB_SHA:0:7}"
+            fi
+          fi
+          if [[ ${#image_tag} -gt 120 ]] || ! [[ "$image_tag" =~ ^(sha-[0-9a-f]{7,40}|v[0-9][0-9A-Za-z._-]*)$ ]]; then
+            echo '::error::Invalid image tag. Expected sha-<7-40 lowercase hex characters> or v<version> (maximum 120 characters).'
+            exit 1
+          fi
+          if [[ "$image_tag" == v* ]]; then
+            is_release=true
+            oss_tag="$image_tag"
+            oss_prefix="release/$image_tag"
+          else
+            is_release=false
+            oss_tag="main-${image_tag#sha-}"
+            oss_prefix="ci/main/${image_tag#sha-}"
+          fi
+          {
+            echo "image_tag=$image_tag"
+            echo "is_release=$is_release"
+            echo "oss_tag=$oss_tag"
+            echo "oss_prefix=$oss_prefix"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check controller source and packaging inputs
+        id: source
+        env:
+          IS_RELEASE: ${{ steps.meta.outputs.is_release }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f go.mod ]]; then
+            if [[ "$IS_RELEASE" == true ]]; then
+              echo '::error::Cannot publish a release before controller source and packaging inputs exist.'
+              exit 1
+            fi
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::Controller source is not implemented yet. Image builds and publication are skipped.'
+            {
+              echo '## Images not built'
+              echo 'This repository currently contains project documentation and CI scaffolding.'
+              echo 'Controller source (go.mod) is absent. No runtime image, Sealos cluster image, or release archive was published.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          required=(.go-version Makefile Dockerfile deploy/Kubefile deploy/entrypoint.sh)
+          missing=0
+          for file in "${required[@]}"; do
+            if [[ ! -s "$file" ]]; then
+              echo "::error file=$file::Required build input is missing or empty."
+              missing=1
+            fi
+          done
+          if [[ "$missing" == 1 ]]; then
+            exit 1
+          fi
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Verify controller source and deployment
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'true'
+    runs-on: namespace-profile-sealos-apps-amd64
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: .go-version
+          cache: true
+      - name: Install Helm
+        run: curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+      - name: Verify source and deployment resources
+        run: |
+          set -euo pipefail
+          make verify
+          make deploy-verify
+          git diff --check
+
+  runtime-build:
+    name: Build controller runtime (${{ matrix.arch }})
+    needs: [prepare, verify]
+    if: needs.prepare.outputs.ready == 'true' && github.event_name != 'pull_request'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: namespace-profile-sealos-apps-amd64
+          - arch: arm64
+            platform: linux/arm64
+            runner: namespace-profile-sealos-apps-arm64
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          push: true
+          cache-from: type=gha,scope=runtime-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=runtime-${{ matrix.arch }}
+          tags: ${{ env.CONTROLLER_IMAGE }}:${{ needs.prepare.outputs.image_tag }}-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.image_tag }}
+
+  runtime-manifest:
+    name: Publish controller multi-arch manifest
+    needs: [prepare, runtime-build]
+    runs-on: namespace-profile-sealos-apps-amd64
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish manifest
+        env:
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+          IS_RELEASE: ${{ needs.prepare.outputs.is_release }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "$CONTROLLER_IMAGE:$IMAGE_TAG" \
+            "$CONTROLLER_IMAGE:$IMAGE_TAG-amd64" "$CONTROLLER_IMAGE:$IMAGE_TAG-arm64"
+          docker buildx imagetools inspect "$CONTROLLER_IMAGE:$IMAGE_TAG"
+          if [[ "$IS_RELEASE" == true ]]; then
+            docker buildx imagetools create -t "$CONTROLLER_IMAGE:latest" "$CONTROLLER_IMAGE:$IMAGE_TAG"
+          fi
+
+  cluster-build:
+    name: Build Sealos cluster image (${{ matrix.arch }})
+    needs: [prepare, runtime-manifest]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: namespace-profile-sealos-apps-amd64
+          - arch: arm64
+            platform: linux/arm64
+            runner: namespace-profile-sealos-apps-arm64
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Sealos
+        run: sudo bash .github/scripts/install.sh
+      - name: Install Helm
+        run: curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Prepare deployment resources and cache runtime images
+        env:
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+          IMAGE_ARCH: ${{ matrix.arch }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          make prepare-cluster-image IMAGE="$CONTROLLER_IMAGE:$IMAGE_TAG"
+          sudo sealos login -u "$GHCR_USERNAME" -p "$GHCR_TOKEN" ghcr.io
+          cd deploy
+          sudo sealos registry save --registry-dir="registry_$IMAGE_ARCH" --arch "$IMAGE_ARCH" .
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and push Sealos cluster image
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy
+          file: deploy/Kubefile
+          platforms: ${{ matrix.platform }}
+          push: true
+          cache-from: type=gha,scope=cluster-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=cluster-${{ matrix.arch }}
+          tags: ${{ env.CLUSTER_IMAGE }}:${{ needs.prepare.outputs.image_tag }}-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.image_tag }}
+      - name: Save Sealos cluster image archive
+        env:
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+          IMAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          archive="storage-autoresize-controller-cluster-$IMAGE_TAG-$IMAGE_ARCH.tar.gz"
+          docker pull --platform "linux/$IMAGE_ARCH" "$CLUSTER_IMAGE:$IMAGE_TAG-$IMAGE_ARCH"
+          mkdir -p release
+          docker save "$CLUSTER_IMAGE:$IMAGE_TAG-$IMAGE_ARCH" | gzip > "release/$archive"
+          (cd release && md5sum "$archive" > "$archive.md5")
+      - uses: namespace-actions/upload-artifact@v1
+        with:
+          name: sealos-image-${{ needs.prepare.outputs.image_tag }}-${{ matrix.arch }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 1
+
+  cluster-manifest:
+    name: Publish Sealos multi-arch manifest
+    needs: [prepare, cluster-build]
+    runs-on: namespace-profile-sealos-apps-amd64
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish manifest
+        env:
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+          IS_RELEASE: ${{ needs.prepare.outputs.is_release }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "$CLUSTER_IMAGE:$IMAGE_TAG" \
+            "$CLUSTER_IMAGE:$IMAGE_TAG-amd64" "$CLUSTER_IMAGE:$IMAGE_TAG-arm64"
+          docker buildx imagetools inspect "$CLUSTER_IMAGE:$IMAGE_TAG"
+          if [[ "$IS_RELEASE" == true ]]; then
+            docker buildx imagetools create -t "$CLUSTER_IMAGE:latest" "$CLUSTER_IMAGE:$IMAGE_TAG"
+          fi
+
+  sync-image-aliyun:
+    name: Sync Sealos archive to OSS (${{ matrix.arch }})
+    needs: [prepare, cluster-manifest]
+    runs-on: namespace-profile-sealos-apps-amd64
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Check OSS configuration
+        id: oss
+        env:
+          OSS_ENDPOINT: ${{ secrets.OSS_ENDPOINT }}
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          OSS_BUCKET: ${{ vars.OSS_BUCKET }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$OSS_ENDPOINT" && -n "$OSS_ACCESS_KEY_ID" && -n "$OSS_ACCESS_KEY_SECRET" && -n "$OSS_BUCKET" ]]; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::OSS sync skipped: configure OSS_ENDPOINT, OSS_ACCESS_KEY_ID, OSS_ACCESS_KEY_SECRET, and OSS_BUCKET.'
+          fi
+      - uses: namespace-actions/download-artifact@v2
+        if: steps.oss.outputs.enabled == 'true'
+        with:
+          path: release
+          pattern: sealos-image-${{ needs.prepare.outputs.image_tag }}-${{ matrix.arch }}
+          merge-multiple: true
+      - name: Install OSS tools
+        if: steps.oss.outputs.enabled == 'true'
+        run: curl -fsSL https://gosspublic.alicdn.com/ossutil/install.sh | sudo bash
+      - name: Upload archive and checksum
+        if: steps.oss.outputs.enabled == 'true'
+        env:
+          OSS_ENDPOINT: ${{ secrets.OSS_ENDPOINT }}
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          OSS_BUCKET: ${{ vars.OSS_BUCKET }}
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+          IMAGE_ARCH: ${{ matrix.arch }}
+          OSS_PREFIX: ${{ needs.prepare.outputs.oss_prefix }}
+          OSS_TAG: ${{ needs.prepare.outputs.oss_tag }}
+        run: |
+          set -euo pipefail
+          source="storage-autoresize-controller-cluster-$IMAGE_TAG-$IMAGE_ARCH.tar.gz"
+          target="storage-autoresize-controller-cluster-$OSS_TAG-$IMAGE_ARCH.tar.gz"
+          (cd release && md5sum -c "$source.md5")
+          printf '%s  %s\n' "$(cut -d ' ' -f 1 "release/$source.md5")" "$target" > "release/$target.md5"
+          ossutil64 cp -f -e "$OSS_ENDPOINT" -i "$OSS_ACCESS_KEY_ID" -k "$OSS_ACCESS_KEY_SECRET" \
+            "release/$source" "oss://$OSS_BUCKET/$OSS_PREFIX/$target"
+          ossutil64 cp -f -e "$OSS_ENDPOINT" -i "$OSS_ACCESS_KEY_ID" -k "$OSS_ACCESS_KEY_SECRET" \
+            "release/$target.md5" "oss://$OSS_BUCKET/$OSS_PREFIX/$target.md5"

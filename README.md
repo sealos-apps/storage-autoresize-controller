@@ -7,7 +7,7 @@ with optional Sealos Storage Manager integration and no custom resource definiti
 `resize.sealos.io/*` annotations 声明策略，根据文件系统剩余空间和 inode 指标，
 自动申请增加 PVC 容量。
 
-> 项目状态：需求与架构约定阶段。当前仓库仅包含项目说明，尚未包含控制器实现、
+> 项目状态：需求与架构约定阶段。当前仓库包含项目说明和镜像 CI，尚未包含控制器实现、
 > 可安装的部署资源或已发布镜像。下文描述的是后续开发目标，不代表已实现的能力。
 
 ## 项目目标
@@ -117,6 +117,43 @@ Storage Manager 的集群镜像可选择安装该组件，或使用集群中已�
 Helm Chart、YAML 包和单个运行容器镜像不作为最终交付物。
 
 当前尚无安装命令和发布镜像；待实现与集群验收完成后补充。
+
+## 镜像 CI
+
+[images 工作流](.github/workflows/images.yml) 参考 Storage Manager，使用组织的
+Namespace amd64 / arm64 runner。推送 `main`、推送 `v*` 标签或手动触发时运行，
+PR 仅执行就绪检查和代码验证，不发布镜像。
+
+当前没有 `go.mod`，普通提交会明确报告跳过构建，不生成占位镜像。没有代码时尝试
+构建 `v*` 发行版本会失败。添加 `go.mod` 后，缺少必要入口也会失败，不会静默跳过。
+
+接入实际实现时需要补齐：
+
+- `.go-version`、`go.mod` 及 Controller 源码。
+- 根目录 `Dockerfile`，用于构建 Controller 运行镜像。
+- `Makefile` 的 `verify`、`deploy-verify` 和 `prepare-cluster-image` 目标。
+- `deploy/Kubefile`、`deploy/entrypoint.sh` 及实际部署资源。
+- `make prepare-cluster-image IMAGE=<运行镜像:标签>` 必须将准确镜像引用写入
+  `deploy/` 内实际安装使用的资源，供 Sealos 扫描缓存；`Kubefile` 必须将
+  `registry_${TARGETARCH}` 缓存和部署入口打包到集群镜像。
+
+代码就绪后，流程为源码与部署验证 → 双架构运行镜像 → 运行镜像多架构 manifest →
+缓存运行镜像并构建双架构 Sealos 集群镜像 → 集群镜像多架构 manifest → 导出归档。
+镜像地址约定为：
+
+```text
+ghcr.io/sealos-apps/storage-autoresize-controller/storage-autoresize-controller:<tag>
+ghcr.io/sealos-apps/storage-autoresize-controller/storage-autoresize-controller-cluster:<tag>
+```
+
+普通提交使用 `sha-<短提交号>`，发行使用 `v*`，仅发行版本更新 `latest`。
+手动触发的 `version` 输入只控制产物标签，构建源码始终来自所选 Git ref。
+归档和 md5 校验文件作为 Actions artifacts 保留 1 天。
+
+可选 OSS 同步沿用 Storage Manager 的配置：Secrets `OSS_ENDPOINT`、
+`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`，以及 Variable `OSS_BUCKET`。
+未配置时跳过 OSS 上传；无需新增 GHCR 密钥，镜像发布使用 `GITHUB_TOKEN`。
+成功通过 CI 不代表已完成真实集群安装和扩容验收。
 
 ## 开发与验收约定
 
