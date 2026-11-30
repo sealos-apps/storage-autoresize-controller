@@ -134,7 +134,8 @@ PR 仅执行就绪检查和代码验证，不发布镜像。
 
 实现已提供 `.go-version`、Go 入口、Dockerfile、Makefile 与独立部署入口。
 `make prepare-cluster-image IMAGE=...` 将准确运行镜像写入实际安装使用的资源，
-供 Sealos 扫描缓存；集群镜像同时打包缓存和安装入口。
+与安装资源绑定；CI 使用不带位置参数的 `sealos registry save --images=...` 缓存该镜像，
+并校验缓存内容及架构。集群镜像同时打包缓存和安装入口。
 
 流程为源码与部署验证 → 双架构运行镜像 → 运行镜像多架构 manifest →
 缓存运行镜像并构建双架构 Sealos 集群镜像 → 集群镜像多架构 manifest → 导出归档。
@@ -258,7 +259,7 @@ make deploy-verify
 make prepare-cluster-image IMAGE=<exact-runtime-image:tag-or-digest>
 # On Linux, cache runtime images before building deploy/Kubefile:
 cd deploy
-sealos registry save --registry-dir=registry_amd64 --arch amd64 .
+sealos registry save --registry-dir=registry_amd64 --arch amd64 --images=<exact-runtime-image:tag-or-digest>
 sealos build --build-arg TARGETARCH=amd64 -f Kubefile -t <cluster-image:tag> .
 ```
 

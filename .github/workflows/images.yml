@@ -191,6 +191,8 @@ jobs:
           docker buildx imagetools create -t "$CONTROLLER_IMAGE:$IMAGE_TAG" \
             "$CONTROLLER_IMAGE:$IMAGE_TAG-amd64" "$CONTROLLER_IMAGE:$IMAGE_TAG-arm64"
           docker buildx imagetools inspect "$CONTROLLER_IMAGE:$IMAGE_TAG"
+          docker buildx imagetools inspect --raw "$CONTROLLER_IMAGE:$IMAGE_TAG" | \
+            python3 -c 'import json, sys; p = {m["platform"]["os"]+"/"+m["platform"]["architecture"] for m in json.load(sys.stdin)["manifests"] if m.get("platform", {}).get("os") == "linux"}; assert p == {"linux/amd64", "linux/arm64"}, p; print("Verified platforms:", sorted(p))'
           if [[ "$IS_RELEASE" == true ]]; then
             docker buildx imagetools create -t "$CONTROLLER_IMAGE:latest" "$CONTROLLER_IMAGE:$IMAGE_TAG"
           fi
@@ -232,7 +234,37 @@ jobs:
           make prepare-cluster-image IMAGE="$CONTROLLER_IMAGE:$IMAGE_TAG"
           sudo sealos login -u "$GHCR_USERNAME" -p "$GHCR_TOKEN" ghcr.io
           cd deploy
-          sudo sealos registry save --registry-dir="registry_$IMAGE_ARCH" --arch "$IMAGE_ARCH" --images="$CONTROLLER_IMAGE:$IMAGE_TAG" .
+          # A positional context makes Sealos ignore --images and scan the context.
+          sudo sealos registry save --registry-dir="registry_$IMAGE_ARCH" --arch "$IMAGE_ARCH" --images="$CONTROLLER_IMAGE:$IMAGE_TAG"
+          python3 - "$IMAGE_ARCH" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+
+          arch = sys.argv[1]
+          root = Path(f"registry_{arch}")
+          links = list(root.glob("**/_manifests/tags/*/current/link"))
+          assert len(links) == 1, f"Expected one cached runtime tag, found {len(links)}"
+          blobs = {p.parent.name: p for p in root.rglob("data") if p.is_file()}
+          def read_blob(digest):
+              checksum = digest.split(":", 1)[1]
+              data = blobs[checksum].read_bytes()
+              assert hashlib.sha256(data).hexdigest() == checksum, "Corrupt cache blob"
+              return data
+          digest = links[0].read_text().strip()
+          manifest = json.loads(read_blob(digest))
+          if "manifests" in manifest:
+              selected = [m for m in manifest["manifests"] if m.get("platform", {}).get("architecture") == arch]
+              assert len(selected) == 1, "Cached index is missing the requested platform"
+              digest = selected[0]["digest"]
+              manifest = json.loads(read_blob(digest))
+          config = json.loads(read_blob(manifest["config"]["digest"]))
+          assert config["os"] == "linux" and config["architecture"] == arch, "Wrong cached runtime platform"
+          for layer in manifest["layers"]:
+              read_blob(layer["digest"])
+          print(f"Verified linux/{arch} runtime cache: {digest}, {len(manifest['layers'])} layers")
+          PY
       - uses: docker/setup-buildx-action@v3
       - name: Build and push Sealos cluster image
         uses: docker/build-push-action@v6
@@ -259,7 +291,7 @@ jobs:
           mkdir -p release
           docker save "$CLUSTER_IMAGE:$IMAGE_TAG-$IMAGE_ARCH" | gzip > "release/$archive"
           (cd release && md5sum "$archive" > "$archive.md5")
-      - uses: namespace-actions/upload-artifact@v1
+      - uses: actions/upload-artifact@v7
         with:
           name: sealos-image-${{ needs.prepare.outputs.image_tag }}-${{ matrix.arch }}
           path: release/*
@@ -289,6 +321,8 @@ jobs:
           docker buildx imagetools create -t "$CLUSTER_IMAGE:$IMAGE_TAG" \
             "$CLUSTER_IMAGE:$IMAGE_TAG-amd64" "$CLUSTER_IMAGE:$IMAGE_TAG-arm64"
           docker buildx imagetools inspect "$CLUSTER_IMAGE:$IMAGE_TAG"
+          docker buildx imagetools inspect --raw "$CLUSTER_IMAGE:$IMAGE_TAG" | \
+            python3 -c 'import json, sys; p = {m["platform"]["os"]+"/"+m["platform"]["architecture"] for m in json.load(sys.stdin)["manifests"] if m.get("platform", {}).get("os") == "linux"}; assert p == {"linux/amd64", "linux/arm64"}, p; print("Verified platforms:", sorted(p))'
           if [[ "$IS_RELEASE" == true ]]; then
             docker buildx imagetools create -t "$CLUSTER_IMAGE:latest" "$CLUSTER_IMAGE:$IMAGE_TAG"
           fi
@@ -320,7 +354,7 @@ jobs:
             echo 'enabled=false' >> "$GITHUB_OUTPUT"
             echo '::notice::OSS sync skipped: configure OSS_ENDPOINT, OSS_ACCESS_KEY_ID, OSS_ACCESS_KEY_SECRET, and OSS_BUCKET.'
           fi
-      - uses: namespace-actions/download-artifact@v2
+      - uses: actions/download-artifact@v8
         if: steps.oss.outputs.enabled == 'true'
         with:
           path: release

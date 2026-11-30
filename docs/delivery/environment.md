@@ -31,12 +31,20 @@ or `kubernetes_cluster`). Bearer authentication requires HTTPS.
 
 ## Sealos cache scanner verification
 
-`sealos registry save .` scans recognized `manifests`, `charts` and `images`
-directories. A `rendered/` directory alone was empirically skipped. Preparation
-now emits the actual rendered Deployment under `manifests/controller.yaml`, with
-the same exact image as the installation's image.json, and the Kubefile includes
-it. CI also explicitly passes the built runtime image with `--images` to prevent
-silent omission. The supported flags were checked against `sealos registry save --help` on the designated host; scanner behavior was verified with isolated build contexts.
+Sealos 5.1.2-rc5/rc6 gives a positional build context priority over `--images`.
+The original combination `--images=<runtime> .` silently scanned the context and
+produced zero cached files in the actual CI run. Explicit image mode must omit
+that positional `.`. An isolated designated-host reproduction produced zero files
+with the context and 32 files / 13 runtime layers without it.
+
+Preparation keeps the actual Deployment and installation image reference bound
+for review; CI does not rely on automatic extraction from the JSON-formatted
+manifest. After caching, CI checks the tag, SHA256 of every referenced blob and
+runtime OS/architecture before building the cluster image. The check rejected the
+empty cache and accepted the real cache. Both published indexes also require
+`linux/amd64` and `linux/arm64`.
+
+Source: [Sealos registry command implementation](https://github.com/labring/sealos/blob/v5.1.2-rc5/lifecycle/pkg/sreg/registry/commands/save.go).
 
 ## CSI allocation rounding
 

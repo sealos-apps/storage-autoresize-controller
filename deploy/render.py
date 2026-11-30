@@ -176,7 +176,7 @@ def main():
         manifests = dest.parent / "manifests"
         manifests.mkdir(parents=True, exist_ok=True)
         deployment = next(r for r in resources if r["kind"] == "Deployment")
-        # JSON is valid YAML; a single Deployment under manifests is recognized by Sealos.
+        # Bind the reviewable deployment to the exact installation image reference.
         (manifests / "controller.yaml").write_text(json.dumps(deployment, indent=2)+"\n")
         (dest / "image.json").write_text(json.dumps({"image": image})+"\n")
         (dest / "resources.json").write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": resources}, indent=2)+"\n")
