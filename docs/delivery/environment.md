@@ -36,7 +36,7 @@ directories. A `rendered/` directory alone was empirically skipped. Preparation
 now emits the actual rendered Deployment under `manifests/controller.yaml`, with
 the same exact image as the installation's image.json, and the Kubefile includes
 it. CI also explicitly passes the built runtime image with `--images` to prevent
-silent omission. See the [Sealos registry command reference](https://sealos.io/docs/5.0.0/developer-guide/lifecycle-management/reference/sealos/commands/registry/).
+silent omission. The supported flags were checked against `sealos registry save --help` on the designated host; scanner behavior was verified with isolated build contexts.
 
 ## CSI allocation rounding
 

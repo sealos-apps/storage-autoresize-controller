@@ -1,6 +1,6 @@
 # 独立 Storage Autoresize Controller 设计草案
 
-状态：供审阅的设计与开发里程碑，尚未开始功能实现。
+状态：设计已批准并完成首版实现。实际验证结果与边界见 `docs/delivery/2026-11-30-acceptance.md`；本文件保留设计依据。
 
 ## 已确定的范围
 
