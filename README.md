@@ -7,8 +7,9 @@ with optional Sealos Storage Manager integration and no custom resource definiti
 `resize.sealos.io/*` annotations 声明策略，根据文件系统剩余空间和 inode 指标，
 自动申请增加 PVC 容量。
 
-> 项目状态：需求与架构约定阶段。当前仓库包含项目说明和镜像 CI，尚未包含控制器实现、
-> 可安装的部署资源或已发布镜像。下文描述的是后续开发目标，不代表已实现的能力。
+> 项目状态：独立 Controller 已通过指定 amd64 集群验收；CI 已发布 amd64/arm64 Sealos 集群镜像，
+> 并完成 CI amd64 产物部署。产物、摘要与支持边界见 [CI 验收记录](docs/delivery/2026-11-30-ci-multiarch.md)。
+> Storage Manager UI 和联合安装尚未实现。
 
 ## 项目目标
 
@@ -17,7 +18,7 @@ with optional Sealos Storage Manager integration and no custom resource definiti
 - 可与 Storage Manager 联合部署，由其提供策略配置、状态和事件展示。
 - 根据可用空间或可用 inode 阈值触发扩容，支持固定容量或百分比增量及容量上限。
 - 明确区分扩容请求已提交、底层扩容进行中和文件系统扩容完成。
-- 为多租户环境提供平台限制，并支持可选的 Sealos 账户配额集成。
+- 为多租户环境提供容量限制，遵守 namespace 上的 Kubernetes ResourceQuota 存储配额。
 - 最终以 Sealos 集群镜像交付，覆盖独立安装和联合安装两种方式。
 
 与 HPA 类似，本项目通过指标驱动控制循环；调整对象是 PVC 的容量请求。
@@ -57,10 +58,14 @@ API、Encore runtime、浏览器会话或用户是否打开页面。Storage Mana
 Controller 将拥有独立的 Deployment、ServiceAccount、RBAC、配置、健康检查和
 leader election。联合安装时应支持复用已有 Controller，避免两个独立安装实例重复管理同一 PVC。
 
+首版只交付独立 Controller。Storage Manager UI 和联合安装属于后续独立阶段，
+不作为首版发布依赖。设计与开发里程碑见
+[独立 Controller 设计草案](docs/superpowers/specs/2026-11-30-standalone-controller-design.md)。
+
 ## Annotation 契约
 
 统一使用 `resize.sealos.io` 前缀。第一版不提供 `resize.topolvm.io/*` 兼容逻辑。
-以下是预定契约，具体默认值及校验规则将在实现前进一步明确。
+默认空间/inode 阈值和百分比增量均为 `10%`，默认冷却时间 `5m`。
 
 | 所在资源 | Annotation | 含义 |
 | --- | --- | --- |
@@ -69,6 +74,7 @@ leader election。联合安装时应支持复用已有 Controller，避免两个
 | PVC | `resize.sealos.io/threshold` | 可用空间触发阈值，支持百分比或固定容量 |
 | PVC | `resize.sealos.io/inodes-threshold` | 可用 inode 百分比触发阈值 |
 | PVC | `resize.sealos.io/increase` | 每次扩容增量，支持百分比或固定容量 |
+| PVC | `resize.sealos.io/cooldown` | 确认完成后到下次申请的冷却时间，默认 `5m` |
 
 例如，以下策略声明剩余空间不足 20% 或剩余 inode 不足 10% 时，申请增加
 `20Gi`，自动扩容目标不超过 `500Gi`：
@@ -94,8 +100,8 @@ metadata:
 `threshold: "20%"` 表示剩余空间不足 20%，不是使用率达到 20%。配置上限不代表
 预留了相应存储或账户配额，也不保证底层存储一定能够扩容。
 
-必要的内部运行记录也使用 `resize.sealos.io/*`，例如候选字段
-`resize.sealos.io/pre_capacity_bytes`；此类字段由 Controller 管理，不属于用户策略。
+必要的内部运行记录也使用 `resize.sealos.io/*`，如
+`resize.sealos.io/state`、`resize.sealos.io/status` 和 `resize.sealos.io/message`；此类字段由 Controller 管理，不属于用户策略。
 扩容状态优先使用 PVC 原生字段，并通过 Events、指标及必要的状态 annotations 提供原因。
 
 ## 运行条件与保护边界
@@ -106,8 +112,11 @@ metadata:
 - 指标源聚合多个集群时，需要限定集群范围；同一 PVC 的多份采样需要明确聚合规则。
 - 扩容中不得持续叠加新的容量请求；需要处理冷却时间、并发修改、人工扩容和重启恢复。
 - PVC 策略受平台限制和 Kubernetes ResourceQuota 等约束；用户配置不能突破平台限制。
-- Sealos 账户配额属于可选集成；启用后查询失败应阻止扩容，不得静默降级绕过检查。
-- 后台配额认证必须独立于浏览器用户会话；不得将用户 Token 写入 annotations。
+- Sealos 环境使用 namespace 上的原生 `requests.storage` 配额，不接入账户服务或用户 Token。
+- 扩容前检查增量是否符合相关 ResourceQuota；API Server 的 quota admission 是最终约束，
+  不能把本地读取的剩余额度当作已预留额度，也不修改配额对象。
+- 配额读取失败或适用配额的使用量尚未就绪时阻止扩容；没有存储配额的 namespace
+  仍受显式启用、PVC 上限和配置的平台上限约束。
 - 自动扩容不依赖创建临时 File Browser Pod，也不通过挂载用户 PVC 来探测空间。
 
 ## 交付方式
@@ -116,7 +125,7 @@ metadata:
 Storage Manager 的集群镜像可选择安装该组件，或使用集群中已有的安装。
 Helm Chart、YAML 包和单个运行容器镜像不作为最终交付物。
 
-当前尚无安装命令和发布镜像；待实现与集群验收完成后补充。
+安装方式见下方 Sealos 集群镜像说明；公开镜像发布与本地集群验收分别记录。
 
 ## 镜像 CI
 
@@ -124,20 +133,12 @@ Helm Chart、YAML 包和单个运行容器镜像不作为最终交付物。
 Namespace amd64 / arm64 runner。推送 `main`、推送 `v*` 标签或手动触发时运行，
 PR 仅执行就绪检查和代码验证，不发布镜像。
 
-当前没有 `go.mod`，普通提交会明确报告跳过构建，不生成占位镜像。没有代码时尝试
-构建 `v*` 发行版本会失败。添加 `go.mod` 后，缺少必要入口也会失败，不会静默跳过。
+实现已提供 `.go-version`、Go 入口、Dockerfile、Makefile 与独立部署入口。
+`make prepare-cluster-image IMAGE=...` 将准确运行镜像写入实际安装使用的资源，
+与安装资源绑定；CI 使用不带位置参数的 `sealos registry save --images=...` 缓存该镜像，
+并校验缓存内容及架构。集群镜像同时打包缓存和安装入口。
 
-接入实际实现时需要补齐：
-
-- `.go-version`、`go.mod` 及 Controller 源码。
-- 根目录 `Dockerfile`，用于构建 Controller 运行镜像。
-- `Makefile` 的 `verify`、`deploy-verify` 和 `prepare-cluster-image` 目标。
-- `deploy/Kubefile`、`deploy/entrypoint.sh` 及实际部署资源。
-- `make prepare-cluster-image IMAGE=<运行镜像:标签>` 必须将准确镜像引用写入
-  `deploy/` 内实际安装使用的资源，供 Sealos 扫描缓存；`Kubefile` 必须将
-  `registry_${TARGETARCH}` 缓存和部署入口打包到集群镜像。
-
-代码就绪后，流程为源码与部署验证 → 双架构运行镜像 → 运行镜像多架构 manifest →
+流程为源码与部署验证 → 双架构运行镜像 → 运行镜像多架构 manifest →
 缓存运行镜像并构建双架构 Sealos 集群镜像 → 集群镜像多架构 manifest → 导出归档。
 镜像地址约定为：
 
@@ -158,19 +159,116 @@ ghcr.io/sealos-apps/storage-autoresize-controller/storage-autoresize-controller-
 ## 开发与验收约定
 
 - 每项功能明确验收条件，完成本地测试、真实集群验证及受影响流程回归。
-- 覆盖独立部署和联合部署，包括关闭 Storage Manager 后 Controller 继续工作的场景。
+- 首版在不安装 Storage Manager 的情况下验收独立部署；UI 和联合安装阶段再补充相关回归。
 - 覆盖阈值、上限、配额拒绝、指标异常、扩容失败、并发冲突、重启恢复和重复扩容保护。
 - 验证 Sealos 集群镜像的实际安装、升级和运行流程，不能仅以构建成功作为验收。
 - 小步提交有效改动，保留原因和验证记录，清理无用代码及临时调试内容。
 - 测试必须编写并运行；测试文件及其修改仅供本地验证，不纳入 Git 提交。
 - 不提交 kubeconfig、密码、Token、本地环境配置或生成的临时产物。
-- 当前尚无构建或测试入口；引入实现后再提供可实际执行的命令。
+- 本地入口：`make verify`、`make test-race`、`make deploy-verify`。
 
 ## 参考与来源
 
 本项目的初步设计参考 [TopoLVM pvc-autoresizer](https://github.com/topolvm/pvc-autoresizer)。
-当前仓库不是上游 fork，也尚未复制其实现代码。后续若复用上游源码，必须保留适用的
-Apache-2.0 许可证、版权声明及其他要求的归属信息。
+当前仓库不是上游 fork。策略名称、默认值和 GiB 取整约定参考上游；容量计算、
+指标校验、配额及协调实现重新编写，归属见 [NOTICE](NOTICE)，许可证见 [LICENSE](LICENSE)。
 
 - [Kubernetes PVC 扩容](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#expanding-persistent-volumes-claims)
 - [Kubernetes CSI 扩容机制](https://kubernetes-csi.github.io/docs/volume-expansion.html)
+
+## Controller implementation
+
+The standalone implementation is in `cmd/storage-autoresize-controller` and
+`internal/`. It uses native Kubernetes APIs and does not require Storage Manager,
+Encore, a webhook or CRDs. The current acceptance baseline is Kubernetes 1.28.15
+with OpenEBS LVM 1.4.0; see [environment evidence](docs/delivery/environment.md).
+
+Enable a StorageClass and set a per-PVC ceiling explicitly:
+
+```sh
+kubectl annotate storageclass <class> resize.sealos.io/enabled=true
+kubectl annotate pvc -n <namespace> <pvc> \
+  resize.sealos.io/storage_limit=100Gi \
+  resize.sealos.io/threshold=10% \
+  resize.sealos.io/inodes-threshold=10% \
+  resize.sealos.io/increase=10% \
+  resize.sealos.io/cooldown=5m
+```
+
+`threshold` and `increase` also accept positive Kubernetes quantities. Set
+`inodes-threshold=0%` when inode metrics are unavailable. At least one trigger
+must remain enabled. A complete expansion step must fit every applicable native
+ResourceQuota. The controller never increases quota or shrinks a PVC.
+
+First enablement establishes a baseline and waits for cooldown. Newly created
+PVCs also wait a default five-minute observation window. The controller records
+its state in `resize.sealos.io/state`, status in `resize.sealos.io/status` and a
+bounded explanation in `resize.sealos.io/message`. It changes storage requests
+only; CSI performs the actual expansion. Missing metrics and incomplete native
+expansions pause further requests. See the environment document for the limits
+of kubelet metric identity and filesystem capacity tolerance.
+
+### Sealos cluster image installation
+
+Install the **cluster image** built by the workflow, providing the address of a
+single-cluster Prometheus-compatible endpoint:
+
+```sh
+sealos run <storage-autoresize-controller-cluster:tag> \
+  --env METRICS_URL=http://prometheus.monitoring.svc:9090 \
+  --env METRICS_SINGLE_CLUSTER=true
+```
+
+The image contains the runtime image cache and standalone installation scripts.
+The host needs `kubectl`, `bash`, and Python 3; it does not need Sealos Cloud
+scripts. Default installation namespace is `storage-autoresize-system`, with two
+replicas sharing one Lease. No StorageClass/PVC is enabled by installation.
+
+Use `--env WATCH_NAMESPACES=tenant-a,tenant-b` for restricted operation: both cache
+and PVC/Quota/Event permissions are scoped to those namespaces. StorageClasses
+remain cluster-read-only. Scope changes require uninstall/reinstall to remove old
+RBAC. Incompatible overlapping installations are rejected by preflight.
+
+For non-default settings, place a JSON config on the installation host based on
+[deploy/config.example.json](deploy/config.example.json), then use
+`--env CONTROLLER_CONFIG=/absolute/path/config.json`. The configuration map is
+preserved across upgrades; explicit environment values override it. A changed
+configuration rolls out the Pods automatically. `INSTALL_NAMESPACE` must match
+`leaderNamespace` when using a custom namespace.
+
+Declare `singleCluster: true` only for a dedicated endpoint; shared endpoints require a cluster equality matcher. Historical series in the 24 hours preceding PVC creation block resizing even after cooldown. After verifying volume identity and measurements, an administrator may set `resize.sealos.io/metrics-identity=<current PVC UID>`; never copy that acknowledgement to another PVC.
+
+HTTPS validates certificates. Bearer authentication requires HTTPS. For private CAs or bearer auth, create a Secret in
+the installation namespace, set `METRICS_SECRET=<name>`, and set `metricsCAFile`
+and/or `metricsTokenFile` in the config to `/etc/metrics-auth/<secret-key>`.
+Credentials are mounted and never fetched using Secret-read RBAC. HTTP redirects
+are rejected; bearer credentials are re-read to allow rotation.
+
+Upgrade by running the next cluster image with the same installation namespace.
+Uninstall using the installed image's `ACTION=uninstall` entrypoint (or
+`sealos run <cluster-image> --env ACTION=uninstall`). This removes the controller,
+its permissions and Lease; PVCs, StorageClasses, ResourceQuotas, namespace and
+configuration map remain. User policy and already submitted requests remain.
+
+### Local verification and packaging
+
+```sh
+go mod tidy
+make verify
+make test-race
+make deploy-verify
+make prepare-cluster-image IMAGE=<exact-runtime-image:tag-or-digest>
+# On Linux, cache runtime images before building deploy/Kubefile:
+cd deploy
+sealos registry save --registry-dir=registry_amd64 --arch amd64 --images=<exact-runtime-image:tag-or-digest>
+sealos build --build-arg TARGETARCH=amd64 -f Kubefile -t <cluster-image:tag> .
+```
+
+Tests are mandatory but stay local under the repository development contract.
+New test files are ignored; inspect staged diffs explicitly before committing.
+
+Explicit-cluster integration: `make test-integration KUBECONFIG=/absolute/path/config`. The harness lives in ignored `.local/integration.py` under the local-only test policy; missing harness/config fails clearly.
+
+CSI drivers may round physical allocation above the requested size. `storage_limit`
+limits controller requests; completion follows confirmed native capacity and
+filesystem evidence without rewriting the request to the driver's rounded size.

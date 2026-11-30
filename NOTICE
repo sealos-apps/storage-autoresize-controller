@@ -1,0 +1,13 @@
+Storage Autoresize Controller
+Copyright 2026 Sealos contributors
+
+The annotation policy and reconciliation approach are derived from the design of
+TopoLVM pvc-autoresizer (https://github.com/topolvm/pvc-autoresizer), baseline
+ed15d8abc676e746aa9174e83d8d2af83349b255, licensed under Apache License 2.0.
+Copyright The TopoLVM Authors.
+
+internal/policy/policy.go references the upstream annotation names/defaults and
+GiB rounding convention. Its implementation is newly written using integer
+arithmetic. internal/metrics and internal/controller are newly written with
+source/freshness validation, native quota prechecks and durable recovery.
+No upstream webhook or source files are copied wholesale.

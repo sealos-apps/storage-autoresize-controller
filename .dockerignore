@@ -1,0 +1,8 @@
+.git
+.local
+.superpowers
+.worktrees
+**/*_test.go
+**/__pycache__
+bin
+deploy

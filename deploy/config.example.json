@@ -1,0 +1,13 @@
+{
+  "metricsURL": "http://prometheus.monitoring.svc:9090",
+  "metricsSelector": "job=\"kubelet\",metrics_path=\"/metrics\"",
+  "interval": "1m",
+  "maxMetricAge": "2m",
+  "maxSampleSkew": "30s",
+  "httpTimeout": "5s",
+  "identityWindow": "5m",
+  "namespaces": [],
+  "leaderNamespace": "storage-autoresize-system",
+  "leaderID": "storage-autoresize-controller",
+  "singleCluster": true
+}
