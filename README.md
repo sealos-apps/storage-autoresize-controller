@@ -234,7 +234,7 @@ preserved across upgrades; explicit environment values override it. A changed
 configuration rolls out the Pods automatically. `INSTALL_NAMESPACE` must match
 `leaderNamespace` when using a custom namespace.
 
-Declare `singleCluster: true` only for a dedicated endpoint; shared endpoints require a cluster equality matcher. Historical series predating PVC creation block resizing even after cooldown. After verifying volume identity and measurements, an administrator may set `resize.sealos.io/metrics-identity=<current PVC UID>`; never copy that acknowledgement to another PVC.
+Declare `singleCluster: true` only for a dedicated endpoint; shared endpoints require a cluster equality matcher. Historical series in the 24 hours preceding PVC creation block resizing even after cooldown. After verifying volume identity and measurements, an administrator may set `resize.sealos.io/metrics-identity=<current PVC UID>`; never copy that acknowledgement to another PVC.
 
 HTTPS validates certificates. Bearer authentication requires HTTPS. For private CAs or bearer auth, create a Secret in
 the installation namespace, set `METRICS_SECRET=<name>`, and set `metricsCAFile`
@@ -266,3 +266,7 @@ Tests are mandatory but stay local under the repository development contract.
 New test files are ignored; inspect staged diffs explicitly before committing.
 
 Explicit-cluster integration: `make test-integration KUBECONFIG=/absolute/path/config`. The harness lives in ignored `.local/integration.py` under the local-only test policy; missing harness/config fails clearly.
+
+CSI drivers may round physical allocation above the requested size. `storage_limit`
+limits controller requests; completion follows confirmed native capacity and
+filesystem evidence without rewriting the request to the driver's rounded size.

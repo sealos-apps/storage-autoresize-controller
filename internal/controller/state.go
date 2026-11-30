@@ -13,14 +13,15 @@ const ReasonKey = policy.Prefix + "status"
 const MessageKey = policy.Prefix + "message"
 
 type State struct {
-	Version     int       `json:"version"`
-	UID         string    `json:"uid"`
-	Target      int64     `json:"target"`
-	Prior       int64     `json:"prior"`
-	Before      int64     `json:"before"`
-	Source      string    `json:"source"`
-	RequestedAt time.Time `json:"requestedAt,omitempty"`
-	CompletedAt time.Time `json:"completedAt,omitempty"`
+	Version      int       `json:"version"`
+	UID          string    `json:"uid"`
+	Target       int64     `json:"target"`
+	NativeBefore int64     `json:"nativeBefore,omitempty"`
+	Prior        int64     `json:"prior"`
+	Before       int64     `json:"before"`
+	Source       string    `json:"source"`
+	RequestedAt  time.Time `json:"requestedAt,omitempty"`
+	CompletedAt  time.Time `json:"completedAt,omitempty"`
 }
 
 func load(p *core.PersistentVolumeClaim) (State, bool) {
@@ -30,6 +31,9 @@ func load(p *core.PersistentVolumeClaim) (State, bool) {
 		return s, false
 	}
 	valid := s.Version == 1 && s.UID == string(p.UID) && s.Target == p.Spec.Resources.Requests.Storage().Value() && s.Target > 0 && s.Before > 0 && len(s.Source) == 64 && (!s.RequestedAt.IsZero() || !s.CompletedAt.IsZero())
+	if s.CompletedAt.IsZero() && !s.RequestedAt.IsZero() && (s.NativeBefore < s.Prior || s.NativeBefore >= s.Target) {
+		valid = false
+	}
 	if !s.RequestedAt.IsZero() && (s.Prior <= 0 || s.Prior >= s.Target) {
 		valid = false
 	}

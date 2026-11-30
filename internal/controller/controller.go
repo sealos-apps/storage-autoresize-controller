@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -97,7 +98,12 @@ func (r *Reconciler) write(ctx context.Context, p *core.PersistentVolumeClaim, r
 }
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, err error) {
 	finish := observability.Operation(ctx, "reconcile")
-	defer func() { finish(err) }()
+	defer func() {
+		finish(err)
+		if err != nil {
+			result = ctrl.Result{}
+		}
+	}()
 	result.RequeueAfter = r.Interval
 	if !r.inScope(req.Namespace) {
 		return ctrl.Result{}, nil
@@ -152,6 +158,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	}
 	volume, e := r.Volumes.Volume(ctx, p, pol.Inodes > 0)
 	if e != nil {
+		if errors.Is(e, metrics.ErrIdentityUncertain) {
+			return report("WaitingForMetrics", "historical metrics predate this PVC; verify volume identity before acknowledging its current UID", nil, 0)
+		}
 		return report("WaitingForMetrics", "waiting for complete, fresh, consistent volume statistics", nil, 0)
 	}
 	if !metrics.Fits(volume.Capacity, max(request, capacity)) {
@@ -170,7 +179,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 		return report("Error", "operation record has a future timestamp", nil, 0)
 	}
 	if state.CompletedAt.IsZero() {
-		if !metrics.Expanded(volume, state.Before, state.Target, state.Prior, state.RequestedAt) {
+		if !metrics.Expanded(volume, state.Before, capacity, state.NativeBefore, state.RequestedAt) {
 			return report("Resizing", "native capacity is ready; waiting for post-request filesystem growth", nil, 0)
 		}
 		state.CompletedAt = now
@@ -207,7 +216,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	if e = quota.Check(quotas.Items, *p.Spec.StorageClassName, target-request); e != nil {
 		return report("QuotaBlocked", e.Error(), nil, 0)
 	}
-	state = State{Version: 1, UID: string(p.UID), Target: target, Prior: request, Before: volume.Capacity, Source: volume.SourceID, RequestedAt: now}
+	state = State{Version: 1, UID: string(p.UID), Target: target, Prior: request, NativeBefore: capacity, Before: volume.Capacity, Source: volume.SourceID, RequestedAt: now}
 	e = r.write(ctx, p, "Resizing", "expansion request submitted; waiting for CSI and filesystem", &state, target)
 	// Admission races and response loss are retried only after a fresh read next reconcile.
 	if e != nil {

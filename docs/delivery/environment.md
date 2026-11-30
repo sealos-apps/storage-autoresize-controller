@@ -17,8 +17,8 @@ Standard kubelet statistics do not contain PVC UID or the CSI measurement time. 
 
 The tested support claim is this Kubernetes/CSI combination. Modern client libraries use stable core/storage/coordination APIs; other versions require their own acceptance run.
 
-After review, a historical pre-creation query was added: if a capacity series is
-present immediately before the current PVC creation time, automatic resize stays
+After review, a historical pre-creation query over the preceding 24 hours was added: if a capacity series is
+present in the 24 hours preceding the current PVC creation time, automatic resize stays
 blocked for that UID, beyond the finite observation window. An administrator who
 has verified the current volume statistics may acknowledge this with
 `resize.sealos.io/metrics-identity=<current PVC UID>`. This acknowledgement must
@@ -28,3 +28,21 @@ metrics. Historical-query failure also blocks expansion.
 Configuration must explicitly declare `singleCluster: true` for a dedicated
 endpoint, or provide a cluster identity equality matcher (`cluster`, `cluster_id`
 or `kubernetes_cluster`). Bearer authentication requires HTTPS.
+
+## Sealos cache scanner verification
+
+`sealos registry save .` scans recognized `manifests`, `charts` and `images`
+directories. A `rendered/` directory alone was empirically skipped. Preparation
+now emits the actual rendered Deployment under `manifests/controller.yaml`, with
+the same exact image as the installation's image.json, and the Kubefile includes
+it. CI also explicitly passes the built runtime image with `--images` to prevent
+silent omission. See the [Sealos registry command reference](https://sealos.io/docs/5.0.0/developer-guide/lifecycle-management/reference/sealos/commands/registry/).
+
+## CSI allocation rounding
+
+Live clamp acceptance requested `1500Mi`; OpenEBS LVM allocated/reported `2Gi`.
+Completion therefore compares filesystem evidence with the confirmed native
+capacity (which must already be >= the recorded request), preserving the original
+`1500Mi` request and operation target. The annotation ceiling limits requested
+capacity; it cannot prohibit a CSI driver from rounding its physical allocation.
+The controller never increases the request merely to match that rounding.

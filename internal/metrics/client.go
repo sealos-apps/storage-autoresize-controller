@@ -249,11 +249,11 @@ func Fits(filesystem, request int64) bool {
 }
 
 // Expanded requires post-request samples, near-target capacity and >=80% of requested growth.
-func Expanded(v Volume, before, target, priorRequest int64, requested time.Time) bool {
-	if target <= priorRequest || !v.At.After(requested) || !Fits(v.Capacity, target) {
+func Expanded(v Volume, before, target, priorCapacity int64, requested time.Time) bool {
+	if target <= priorCapacity || !v.At.After(requested) || !Fits(v.Capacity, target) {
 		return false
 	}
-	delta := target - priorRequest
+	delta := target - priorCapacity
 	return v.Capacity > before && v.Capacity-before >= delta-delta/5
 }
 
@@ -264,7 +264,7 @@ func (c *Client) IdentitySafe(ctx context.Context, ns, name string, created time
 		return false, fmt.Errorf("missing PVC creation time")
 	}
 	selector := c.Selector + ",namespace=" + strconv.Quote(ns) + ",persistentvolumeclaim=" + strconv.Quote(name)
-	rows, e := c.query(ctx, "kubelet_volume_stats_capacity_bytes{"+selector+"}", created.Add(-time.Second))
+	rows, e := c.query(ctx, "count_over_time(kubelet_volume_stats_capacity_bytes{"+selector+"}[24h])", created.Add(-time.Second))
 	if e != nil {
 		return false, e
 	}

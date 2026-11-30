@@ -2,12 +2,15 @@ package metrics
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/sealos-apps/storage-autoresize-controller/internal/observability"
 	core "k8s.io/api/core/v1"
 	"sync"
 	"time"
 )
+
+var ErrIdentityUncertain = errors.New("historical metrics predate current PVC")
 
 // Provider shares one batch snapshot across PVC reconciles. Expired/error data is never reused.
 type Provider struct {
@@ -43,7 +46,7 @@ func (p *Provider) Volume(ctx context.Context, pvc *core.PersistentVolumeClaim, 
 			p.identities[uid] = safe
 		}
 		if !safe {
-			return Volume{}, fmt.Errorf("historical metrics predate current PVC; volume identity needs operator verification")
+			return Volume{}, ErrIdentityUncertain
 		}
 	}
 	if time.Since(p.at) >= p.TTL || p.at.IsZero() {
