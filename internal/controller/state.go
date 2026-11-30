@@ -44,7 +44,7 @@ func nativeBusy(p *core.PersistentVolumeClaim) bool {
 		return true
 	}
 	for _, c := range p.Status.Conditions {
-		if strings.Contains(string(c.Type), "Resize") && c.Status != core.ConditionFalse {
+		if strings.Contains(string(c.Type), "Resiz") && c.Status != core.ConditionFalse {
 			return true
 		}
 	}
