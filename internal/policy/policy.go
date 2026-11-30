@@ -39,6 +39,9 @@ func Bytes(s string) (int64, error) {
 		return 0, fmt.Errorf("invalid storage quantity")
 	}
 	scale := q.AsDec().Scale()
+	if scale < -20 || scale > 20 {
+		return 0, fmt.Errorf("storage quantity exponent out of range")
+	}
 	if scale > 0 {
 		d := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil)
 		rem := new(big.Int)
