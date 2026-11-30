@@ -1,0 +1,139 @@
+# Storage Autoresize Controller
+
+A standalone Kubernetes controller for annotation-driven PVC auto-expansion,
+with optional Sealos Storage Manager integration and no custom resource definitions.
+
+独立部署的 Kubernetes 存储自动扩容控制器。通过 PVC 和 StorageClass 上的
+`resize.sealos.io/*` annotations 声明策略，根据文件系统剩余空间和 inode 指标，
+自动申请增加 PVC 容量。
+
+> 项目状态：需求与架构约定阶段。当前仓库仅包含项目说明，尚未包含控制器实现、
+> 可安装的部署资源或已发布镜像。下文描述的是后续开发目标，不代表已实现的能力。
+
+## 项目目标
+
+- 无需 CRD，直接使用 Kubernetes 原生 PVC、StorageClass 和 annotations。
+- 可脱离 Storage Manager 独立运行，支持通过 kubectl 或 GitOps 管理策略。
+- 可与 Storage Manager 联合部署，由其提供策略配置、状态和事件展示。
+- 根据可用空间或可用 inode 阈值触发扩容，支持固定容量或百分比增量及容量上限。
+- 明确区分扩容请求已提交、底层扩容进行中和文件系统扩容完成。
+- 为多租户环境提供平台限制，并支持可选的 Sealos 账户配额集成。
+- 最终以 Sealos 集群镜像交付，覆盖独立安装和联合安装两种方式。
+
+与 HPA 类似，本项目通过指标驱动控制循环；调整对象是 PVC 的容量请求。
+本项目只做扩容，不执行实际存储缩容，也不创建替代 PVC 或迁移数据。
+
+## 工作方式
+
+```text
+PVC / StorageClass annotations + Prometheus-compatible metrics
+                              |
+                              v
+                storage-autoresize-controller
+                              |
+               策略、指标、配额和扩容状态检查
+                              |
+                              v
+            增加 PVC spec.resources.requests.storage
+                              |
+                              v
+          Kubernetes / CSI 完成卷和文件系统实际扩容
+```
+
+控制器负责决定何时申请扩容及目标容量；实际扩容由 Kubernetes、CSI
+external-resizer、存储驱动和 kubelet 完成。底层存储必须支持对应扩容能力。
+
+## 部署模式
+
+| 模式 | 自动扩容执行 | 策略配置和展示 |
+| --- | --- | --- |
+| 独立部署 | Controller 自行读取策略、获取指标并提交扩容请求 | kubectl、GitOps、Kubernetes Events 和指标 |
+| 与 Storage Manager 联合部署 | 同一个独立 Controller 组件执行 | Storage Manager 提供管理界面和授权后的策略读写 |
+
+两种模式使用相同的镜像和 annotation 契约。Controller 不依赖 Storage Manager
+API、Encore runtime、浏览器会话或用户是否打开页面。Storage Manager 停机或卸载后，
+已配置的自动扩容策略应继续执行。
+
+Controller 将拥有独立的 Deployment、ServiceAccount、RBAC、配置、健康检查和
+leader election。联合安装时应支持复用已有 Controller，避免两个独立安装实例重复管理同一 PVC。
+
+## Annotation 契约
+
+统一使用 `resize.sealos.io` 前缀。第一版不提供 `resize.topolvm.io/*` 兼容逻辑。
+以下是预定契约，具体默认值及校验规则将在实现前进一步明确。
+
+| 所在资源 | Annotation | 含义 |
+| --- | --- | --- |
+| StorageClass | `resize.sealos.io/enabled` | 是否允许该存储类型参与自动扩容 |
+| PVC | `resize.sealos.io/storage_limit` | 自动扩容容量上限，配置示例为 `500Gi` |
+| PVC | `resize.sealos.io/threshold` | 可用空间触发阈值，支持百分比或固定容量 |
+| PVC | `resize.sealos.io/inodes-threshold` | 可用 inode 百分比触发阈值 |
+| PVC | `resize.sealos.io/increase` | 每次扩容增量，支持百分比或固定容量 |
+
+例如，以下策略声明剩余空间不足 20% 或剩余 inode 不足 10% 时，申请增加
+`20Gi`，自动扩容目标不超过 `500Gi`：
+
+```yaml
+# 添加到已有、支持扩容的 StorageClass；仅展示相关字段。
+metadata:
+  annotations:
+    resize.sealos.io/enabled: "true"
+allowVolumeExpansion: true
+```
+
+```yaml
+# 添加到使用上述 StorageClass 的 PVC；仅展示相关字段。
+metadata:
+  annotations:
+    resize.sealos.io/storage_limit: "500Gi"
+    resize.sealos.io/threshold: "20%"
+    resize.sealos.io/inodes-threshold: "10%"
+    resize.sealos.io/increase: "20Gi"
+```
+
+`threshold: "20%"` 表示剩余空间不足 20%，不是使用率达到 20%。配置上限不代表
+预留了相应存储或账户配额，也不保证底层存储一定能够扩容。
+
+必要的内部运行记录也使用 `resize.sealos.io/*`，例如候选字段
+`resize.sealos.io/pre_capacity_bytes`；此类字段由 Controller 管理，不属于用户策略。
+扩容状态优先使用 PVC 原生字段，并通过 Events、指标及必要的状态 annotations 提供原因。
+
+## 运行条件与保护边界
+
+- 首期面向已绑定的 Filesystem PVC；StorageClass 必须允许扩容，CSI 驱动必须支持扩容。
+- 使用 Prometheus / VictoriaMetrics 等兼容指标服务，实际采集能力需要在目标集群验证。
+- 指标缺失、过期、来源不明确或存在无法解释的容量差异时，暂停自动扩容并提供原因。
+- 指标源聚合多个集群时，需要限定集群范围；同一 PVC 的多份采样需要明确聚合规则。
+- 扩容中不得持续叠加新的容量请求；需要处理冷却时间、并发修改、人工扩容和重启恢复。
+- PVC 策略受平台限制和 Kubernetes ResourceQuota 等约束；用户配置不能突破平台限制。
+- Sealos 账户配额属于可选集成；启用后查询失败应阻止扩容，不得静默降级绕过检查。
+- 后台配额认证必须独立于浏览器用户会话；不得将用户 Token 写入 annotations。
+- 自动扩容不依赖创建临时 File Browser Pod，也不通过挂载用户 PVC 来探测空间。
+
+## 交付方式
+
+独立交付物为 Sealos 集群镜像，包含 Controller 运行镜像及必要部署资源。
+Storage Manager 的集群镜像可选择安装该组件，或使用集群中已有的安装。
+Helm Chart、YAML 包和单个运行容器镜像不作为最终交付物。
+
+当前尚无安装命令和发布镜像；待实现与集群验收完成后补充。
+
+## 开发与验收约定
+
+- 每项功能明确验收条件，完成本地测试、真实集群验证及受影响流程回归。
+- 覆盖独立部署和联合部署，包括关闭 Storage Manager 后 Controller 继续工作的场景。
+- 覆盖阈值、上限、配额拒绝、指标异常、扩容失败、并发冲突、重启恢复和重复扩容保护。
+- 验证 Sealos 集群镜像的实际安装、升级和运行流程，不能仅以构建成功作为验收。
+- 小步提交有效改动，保留原因和验证记录，清理无用代码及临时调试内容。
+- 测试必须编写并运行；测试文件及其修改仅供本地验证，不纳入 Git 提交。
+- 不提交 kubeconfig、密码、Token、本地环境配置或生成的临时产物。
+- 当前尚无构建或测试入口；引入实现后再提供可实际执行的命令。
+
+## 参考与来源
+
+本项目的初步设计参考 [TopoLVM pvc-autoresizer](https://github.com/topolvm/pvc-autoresizer)。
+当前仓库不是上游 fork，也尚未复制其实现代码。后续若复用上游源码，必须保留适用的
+Apache-2.0 许可证、版权声明及其他要求的归属信息。
+
+- [Kubernetes PVC 扩容](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#expanding-persistent-volumes-claims)
+- [Kubernetes CSI 扩容机制](https://kubernetes-csi.github.io/docs/volume-expansion.html)
