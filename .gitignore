@@ -1,0 +1,14 @@
+# Local verification only
+*_test.go
+*.test.*
+*.spec.*
+.local/
+.superpowers/
+.worktrees/
+config/*.local.*
+config/kubeconfig*
+bin/
+deploy/registry_*/
+deploy/rendered/
+*.tar
+*.tar.gz
