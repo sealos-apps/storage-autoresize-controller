@@ -11,7 +11,7 @@ import sys
 
 APP = "storage-autoresize-controller"
 DEFAULTS = {
-    "metricsURL": "", "metricsSelector": 'job="kubelet",metrics_path="/metrics"',
+    "singleCluster": False, "metricsURL": "", "metricsSelector": 'job="kubelet",metrics_path="/metrics"',
     "interval": "1m", "maxMetricAge": "2m", "maxSampleSkew": "30s",
     "httpTimeout": "5s", "identityWindow": "5m", "namespaces": [],
     "leaderNamespace": "storage-autoresize-system", "leaderID": APP,
@@ -66,8 +66,9 @@ def render(settings, image):
     for watch in c["namespaces"]:
         add("Role", name, {"rules": [pvc, quota, events]}, watch, "rbac.authorization.k8s.io/v1")
         binding("RoleBinding", "Role", watch)
-    add("Role", APP+"-leader", {"rules": [{"apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "verbs": ["get", "list", "watch", "create", "update", "patch"]}]}, ns, "rbac.authorization.k8s.io/v1")
+    add("Role", APP+"-leader", {"rules": [{"apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "verbs": ["get", "list", "watch", "create", "update", "patch"]}, events]}, ns, "rbac.authorization.k8s.io/v1")
     add("RoleBinding", APP+"-leader", {"roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": APP+"-leader"}, "subjects": subject}, ns, "rbac.authorization.k8s.io/v1")
+    add("Lease", c["leaderID"], api="coordination.k8s.io/v1", namespace=ns)
     runtime = {k: v for k, v in c.items() if k not in ("metricsSecret",)}
     config_data = json.dumps(runtime, sort_keys=True, indent=2)
     cm = add("ConfigMap", APP, {"data": {"config.json": config_data}}, ns)
@@ -93,6 +94,30 @@ def render(settings, image):
     add("Service", APP, {"spec": {"selector": labels, "ports": [{"name": "metrics", "port": 8080, "targetPort": "metrics"}]}}, ns)
     return out
 
+def check_owned(obj, owner):
+    labels = obj["metadata"].get("labels", {})
+    if labels.get("resize.sealos.io/installation") != owner or labels.get("app.kubernetes.io/name") != APP:
+        raise ValueError("refusing to adopt or delete a resource owned by another installation")
+
+
+def get_resource(obj):
+    args = ["get", obj["kind"], obj["metadata"]["name"], "--ignore-not-found", "-o", "json"]
+    if obj["metadata"].get("namespace"):
+        args.extend(["-n", obj["metadata"]["namespace"]])
+    return json.loads(kubectl(*args) or "null")
+
+
+def delete_owned(obj):
+    plural = {"Deployment": "deployments", "ServiceAccount": "serviceaccounts", "Service": "services", "Role": "roles", "RoleBinding": "rolebindings", "ClusterRole": "clusterroles", "ClusterRoleBinding": "clusterrolebindings", "Lease": "leases"}[obj["kind"]]
+    version = obj["apiVersion"]
+    path = "/api/"+version if version == "v1" else "/apis/"+version
+    if obj["metadata"].get("namespace"):
+        path += "/namespaces/"+obj["metadata"]["namespace"]
+    path += "/"+plural+"/"+obj["metadata"]["name"]
+    body = {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": obj["metadata"]["uid"]}, "propagationPolicy": "Foreground"}
+    kubectl("delete", "--raw", path, "-f", "-", data=json.dumps(body))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["prepare", "install", "uninstall"])
@@ -104,16 +129,41 @@ def main():
     c = dict(DEFAULTS)
     ns = os.environ.get("INSTALL_NAMESPACE", c["leaderNamespace"])
     c["leaderNamespace"] = ns
+    existing = None
     if args.action != "prepare":
         existing = json.loads(kubectl("get", "configmap", APP, "-n", ns, "--ignore-not-found", "-o", "json") or "null")
         if existing:
             c.update(json.loads(existing["data"]["config.json"]))
             c["metricsSecret"] = existing["metadata"].get("annotations", {}).get("resize.sealos.io/metrics-secret", "")
+    if args.action == "uninstall":
+        if not existing:
+            raise ValueError("no recorded installation; refusing uninstall")
+        owner = hashlib.sha256(ns.encode()).hexdigest()[:12]
+        check_owned(existing, owner)
+        inventory = json.loads(existing["metadata"].get("annotations", {}).get("resize.sealos.io/inventory", "[]"))
+        if not inventory:
+            raise ValueError("missing installation inventory; refusing uninstall")
+        objects = []
+        for item in inventory:
+            current = get_resource(item)
+            if current:
+                check_owned(current, owner)
+                if current["metadata"]["uid"] != item["metadata"]["uid"]:
+                    raise ValueError("resource UID changed; refusing uninstall")
+                objects.append(current)
+        for obj in sorted(objects, key=lambda o: o["kind"] != "Deployment"):
+            delete_owned(obj)
+        print("Controller uninstalled; user storage and configuration preserved")
+        return
     if args.config:
         c.update(json.loads(Path(args.config).read_text()))
     for env, key in [("METRICS_URL", "metricsURL"), ("METRICS_SELECTOR", "metricsSelector"), ("METRICS_SECRET", "metricsSecret")]:
         if env in os.environ:
             c[key] = os.environ[env]
+    if "METRICS_SINGLE_CLUSTER" in os.environ:
+        if os.environ["METRICS_SINGLE_CLUSTER"] not in ("true", "false"):
+            raise ValueError("METRICS_SINGLE_CLUSTER must be true or false")
+        c["singleCluster"] = os.environ["METRICS_SINGLE_CLUSTER"] == "true"
     if "WATCH_NAMESPACES" in os.environ:
         c["namespaces"] = [s for s in os.environ["WATCH_NAMESPACES"].split(",") if s]
     if c["leaderNamespace"] != ns:
@@ -125,14 +175,6 @@ def main():
         dest.mkdir(parents=True, exist_ok=True)
         (dest / "image.json").write_text(json.dumps({"image": image})+"\n")
         (dest / "resources.json").write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": resources}, indent=2)+"\n")
-        return
-    if args.action == "uninstall":
-        # Never delete a namespace or any PVC/StorageClass/Quota. Preserve ConfigMap for reinstall.
-        removable = [r for r in resources if r["kind"] not in ("Namespace", "ConfigMap")]
-        # Delete in reverse order so the workload stops before permission removal.
-        kubectl("delete", "--ignore-not-found", "-f", "-", data=json.dumps({"apiVersion": "v1", "kind": "List", "items": removable[::-1]}))
-        kubectl("delete", "lease", c["leaderID"], "-n", ns, "--ignore-not-found")
-        print("Controller uninstalled; user storage and configuration preserved")
         return
     if not c["metricsURL"]:
         raise ValueError("set METRICS_URL or provide --config with metricsURL")
@@ -147,7 +189,21 @@ def main():
             raise ValueError("overlapping installation uses an incompatible leader lease")
         if dep["metadata"]["namespace"] == ns and other != c["namespaces"]:
             raise ValueError("changing watch scope requires uninstall then reinstall to remove old RBAC")
+    owner = hashlib.sha256(ns.encode()).hexdigest()[:12]
+    for obj in resources:
+        if obj["kind"] == "Namespace":
+            continue
+        current = get_resource(obj)
+        if current:
+            check_owned(current, owner)
     kubectl("apply", "-f", "-", data=json.dumps({"apiVersion": "v1", "kind": "List", "items": resources}))
+    inventory = []
+    for obj in resources:
+        if obj["kind"] not in ("Namespace", "ConfigMap"):
+            current = get_resource(obj)
+            inventory.append({"apiVersion": current["apiVersion"], "kind": current["kind"], "metadata": {k: v for k, v in current["metadata"].items() if k in ("name", "namespace", "uid")}})
+    patch = {"metadata": {"annotations": {"resize.sealos.io/inventory": json.dumps(inventory)}}}
+    kubectl("patch", "configmap", APP, "-n", ns, "--type=merge", "-p", json.dumps(patch))
     kubectl("rollout", "status", "deployment/"+APP, "-n", ns, "--timeout=180s")
     print("Controller installed from Sealos cluster image")
 

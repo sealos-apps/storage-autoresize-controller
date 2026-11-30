@@ -8,5 +8,6 @@
   "identityWindow": "5m",
   "namespaces": [],
   "leaderNamespace": "storage-autoresize-system",
-  "leaderID": "storage-autoresize-controller"
+  "leaderID": "storage-autoresize-controller",
+  "singleCluster": true
 }

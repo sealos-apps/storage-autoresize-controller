@@ -7,8 +7,8 @@ with optional Sealos Storage Manager integration and no custom resource definiti
 `resize.sealos.io/*` annotations 声明策略，根据文件系统剩余空间和 inode 指标，
 自动申请增加 PVC 容量。
 
-> 项目状态：需求与架构约定阶段。当前仓库包含项目说明和镜像 CI，尚未包含控制器实现、
-> 可安装的部署资源或已发布镜像。下文描述的是后续开发目标，不代表已实现的能力。
+> 项目状态：独立 Controller 已实现，正在指定集群验收。公开发布镜像以已通过验收的版本记录为准。
+> Storage Manager UI 和联合安装尚未实现。
 
 ## 项目目标
 
@@ -64,7 +64,7 @@ leader election。联合安装时应支持复用已有 Controller，避免两个
 ## Annotation 契约
 
 统一使用 `resize.sealos.io` 前缀。第一版不提供 `resize.topolvm.io/*` 兼容逻辑。
-以下是预定契约，具体默认值及校验规则将在实现前进一步明确。
+默认空间/inode 阈值和百分比增量均为 `10%`，默认冷却时间 `5m`。
 
 | 所在资源 | Annotation | 含义 |
 | --- | --- | --- |
@@ -73,6 +73,7 @@ leader election。联合安装时应支持复用已有 Controller，避免两个
 | PVC | `resize.sealos.io/threshold` | 可用空间触发阈值，支持百分比或固定容量 |
 | PVC | `resize.sealos.io/inodes-threshold` | 可用 inode 百分比触发阈值 |
 | PVC | `resize.sealos.io/increase` | 每次扩容增量，支持百分比或固定容量 |
+| PVC | `resize.sealos.io/cooldown` | 确认完成后到下次申请的冷却时间，默认 `5m` |
 
 例如，以下策略声明剩余空间不足 20% 或剩余 inode 不足 10% 时，申请增加
 `20Gi`，自动扩容目标不超过 `500Gi`：
@@ -98,8 +99,8 @@ metadata:
 `threshold: "20%"` 表示剩余空间不足 20%，不是使用率达到 20%。配置上限不代表
 预留了相应存储或账户配额，也不保证底层存储一定能够扩容。
 
-必要的内部运行记录也使用 `resize.sealos.io/*`，例如候选字段
-`resize.sealos.io/pre_capacity_bytes`；此类字段由 Controller 管理，不属于用户策略。
+必要的内部运行记录也使用 `resize.sealos.io/*`，如
+`resize.sealos.io/state`、`resize.sealos.io/status` 和 `resize.sealos.io/message`；此类字段由 Controller 管理，不属于用户策略。
 扩容状态优先使用 PVC 原生字段，并通过 Events、指标及必要的状态 annotations 提供原因。
 
 ## 运行条件与保护边界
@@ -123,7 +124,7 @@ metadata:
 Storage Manager 的集群镜像可选择安装该组件，或使用集群中已有的安装。
 Helm Chart、YAML 包和单个运行容器镜像不作为最终交付物。
 
-当前尚无安装命令和发布镜像；待实现与集群验收完成后补充。
+安装方式见下方 Sealos 集群镜像说明；公开镜像发布与本地集群验收分别记录。
 
 ## 镜像 CI
 
@@ -131,20 +132,11 @@ Helm Chart、YAML 包和单个运行容器镜像不作为最终交付物。
 Namespace amd64 / arm64 runner。推送 `main`、推送 `v*` 标签或手动触发时运行，
 PR 仅执行就绪检查和代码验证，不发布镜像。
 
-当前没有 `go.mod`，普通提交会明确报告跳过构建，不生成占位镜像。没有代码时尝试
-构建 `v*` 发行版本会失败。添加 `go.mod` 后，缺少必要入口也会失败，不会静默跳过。
+实现已提供 `.go-version`、Go 入口、Dockerfile、Makefile 与独立部署入口。
+`make prepare-cluster-image IMAGE=...` 将准确运行镜像写入实际安装使用的资源，
+供 Sealos 扫描缓存；集群镜像同时打包缓存和安装入口。
 
-接入实际实现时需要补齐：
-
-- `.go-version`、`go.mod` 及 Controller 源码。
-- 根目录 `Dockerfile`，用于构建 Controller 运行镜像。
-- `Makefile` 的 `verify`、`deploy-verify` 和 `prepare-cluster-image` 目标。
-- `deploy/Kubefile`、`deploy/entrypoint.sh` 及实际部署资源。
-- `make prepare-cluster-image IMAGE=<运行镜像:标签>` 必须将准确镜像引用写入
-  `deploy/` 内实际安装使用的资源，供 Sealos 扫描缓存；`Kubefile` 必须将
-  `registry_${TARGETARCH}` 缓存和部署入口打包到集群镜像。
-
-代码就绪后，流程为源码与部署验证 → 双架构运行镜像 → 运行镜像多架构 manifest →
+流程为源码与部署验证 → 双架构运行镜像 → 运行镜像多架构 manifest →
 缓存运行镜像并构建双架构 Sealos 集群镜像 → 集群镜像多架构 manifest → 导出归档。
 镜像地址约定为：
 
@@ -171,13 +163,13 @@ ghcr.io/sealos-apps/storage-autoresize-controller/storage-autoresize-controller-
 - 小步提交有效改动，保留原因和验证记录，清理无用代码及临时调试内容。
 - 测试必须编写并运行；测试文件及其修改仅供本地验证，不纳入 Git 提交。
 - 不提交 kubeconfig、密码、Token、本地环境配置或生成的临时产物。
-- 当前尚无构建或测试入口；引入实现后再提供可实际执行的命令。
+- 本地入口：`make verify`、`make test-race`、`make deploy-verify`。
 
 ## 参考与来源
 
 本项目的初步设计参考 [TopoLVM pvc-autoresizer](https://github.com/topolvm/pvc-autoresizer)。
-当前仓库不是上游 fork，也尚未复制其实现代码。后续若复用上游源码，必须保留适用的
-Apache-2.0 许可证、版权声明及其他要求的归属信息。
+当前仓库不是上游 fork。策略名称、默认值和 GiB 取整约定参考上游；容量计算、
+指标校验、配额及协调实现重新编写，归属见 [NOTICE](NOTICE)，许可证见 [LICENSE](LICENSE)。
 
 - [Kubernetes PVC 扩容](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#expanding-persistent-volumes-claims)
 - [Kubernetes CSI 扩容机制](https://kubernetes-csi.github.io/docs/volume-expansion.html)
@@ -221,7 +213,8 @@ single-cluster Prometheus-compatible endpoint:
 
 ```sh
 sealos run <storage-autoresize-controller-cluster:tag> \
-  --env METRICS_URL=http://prometheus.monitoring.svc:9090
+  --env METRICS_URL=http://prometheus.monitoring.svc:9090 \
+  --env METRICS_SINGLE_CLUSTER=true
 ```
 
 The image contains the runtime image cache and standalone installation scripts.
@@ -241,7 +234,9 @@ preserved across upgrades; explicit environment values override it. A changed
 configuration rolls out the Pods automatically. `INSTALL_NAMESPACE` must match
 `leaderNamespace` when using a custom namespace.
 
-HTTPS validates certificates. For private CAs or bearer auth, create a Secret in
+Declare `singleCluster: true` only for a dedicated endpoint; shared endpoints require a cluster equality matcher. Historical series predating PVC creation block resizing even after cooldown. After verifying volume identity and measurements, an administrator may set `resize.sealos.io/metrics-identity=<current PVC UID>`; never copy that acknowledgement to another PVC.
+
+HTTPS validates certificates. Bearer authentication requires HTTPS. For private CAs or bearer auth, create a Secret in
 the installation namespace, set `METRICS_SECRET=<name>`, and set `metricsCAFile`
 and/or `metricsTokenFile` in the config to `/etc/metrics-auth/<secret-key>`.
 Credentials are mounted and never fetched using Secret-read RBAC. HTTP redirects
@@ -269,3 +264,5 @@ sealos build --build-arg TARGETARCH=amd64 -f Kubefile -t <cluster-image:tag> .
 
 Tests are mandatory but stay local under the repository development contract.
 New test files are ignored; inspect staged diffs explicitly before committing.
+
+Explicit-cluster integration: `make test-integration KUBECONFIG=/absolute/path/config`. The harness lives in ignored `.local/integration.py` under the local-only test policy; missing harness/config fails clearly.

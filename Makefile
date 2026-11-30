@@ -20,3 +20,8 @@ deploy-verify:
 	@git diff --check
 prepare-cluster-image:
 	python3 deploy/render.py prepare --config deploy/config.example.json --image $(IMAGE)
+
+test-integration:
+	@test -n "$(KUBECONFIG)" && test -f "$(KUBECONFIG)" || { echo 'Provide KUBECONFIG=/absolute/path to an explicit test cluster config'; exit 1; }
+	@test -f .local/integration.py || { echo 'Local-only integration harness .local/integration.py is missing'; exit 1; }
+	KUBECONFIG="$(KUBECONFIG)" python3 .local/integration.py

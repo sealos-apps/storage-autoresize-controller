@@ -19,6 +19,7 @@ import (
 )
 
 type Config struct {
+	SingleCluster    bool     `json:"singleCluster"`
 	MetricsURL       string   `json:"metricsURL"`
 	MetricsSelector  string   `json:"metricsSelector"`
 	MetricsCAFile    string   `json:"metricsCAFile,omitempty"`
@@ -66,6 +67,9 @@ func (c Config) Validate() error {
 	if !matcher.MatchString(c.MetricsSelector) {
 		return fmt.Errorf("metricsSelector requires nonempty equality label matchers")
 	}
+	if c.MetricsTokenFile != "" && u.Scheme != "https" {
+		return fmt.Errorf("bearer authentication requires HTTPS")
+	}
 	seen := map[string]bool{}
 	for _, part := range strings.Split(c.MetricsSelector, ",") {
 		key := strings.SplitN(part, "=", 2)[0]
@@ -73,6 +77,9 @@ func (c Config) Validate() error {
 			return fmt.Errorf("invalid or repeated source selector label")
 		}
 		seen[key] = true
+	}
+	if !c.SingleCluster && !seen["cluster"] && !seen["cluster_id"] && !seen["kubernetes_cluster"] {
+		return fmt.Errorf("declare singleCluster or provide a cluster identity equality matcher")
 	}
 	for _, s := range []string{c.Interval, c.MaxMetricAge, c.MaxSampleSkew, c.HTTPTimeout, c.IdentityWindow} {
 		d, e := time.ParseDuration(s)

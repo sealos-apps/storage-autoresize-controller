@@ -16,3 +16,15 @@ Read-only discovery against the designated two-node cluster:
 Standard kubelet statistics do not contain PVC UID or the CSI measurement time. A fresh scrape is not proof of fresh CSI statistics. Controller state binds PVC UID; pre-creation samples are rejected, new PVCs wait a 5m identity window, source changes require rebaselining, and native target/capacity checks gate expansion. Known mismatched operation records are discarded, never reused. These guards assume a functioning kubelet volume-stats refresh cycle; they do not authenticate an arbitrarily stale CSI result freshly exported under a reused name. Unsupported monitoring that merges clusters or cannot establish its source identity must not be configured. Same-name replacement and growth/refresh timing are part of live acceptance; no claim of cryptographic metric-to-volume identity is made.
 
 The tested support claim is this Kubernetes/CSI combination. Modern client libraries use stable core/storage/coordination APIs; other versions require their own acceptance run.
+
+After review, a historical pre-creation query was added: if a capacity series is
+present immediately before the current PVC creation time, automatic resize stays
+blocked for that UID, beyond the finite observation window. An administrator who
+has verified the current volume statistics may acknowledge this with
+`resize.sealos.io/metrics-identity=<current PVC UID>`. This acknowledgement must
+never be copied to replacement PVCs. It does not invent a UID label in kubelet
+metrics. Historical-query failure also blocks expansion.
+
+Configuration must explicitly declare `singleCluster: true` for a dedicated
+endpoint, or provide a cluster identity equality matcher (`cluster`, `cluster_id`
+or `kubernetes_cluster`). Bearer authentication requires HTTPS.

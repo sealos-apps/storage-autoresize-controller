@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"github.com/sealos-apps/storage-autoresize-controller/internal/policy"
 	core "k8s.io/api/core/v1"
+	"strings"
 	"time"
 )
 
@@ -39,7 +40,7 @@ func nativeBusy(p *core.PersistentVolumeClaim) bool {
 		return true
 	}
 	for _, c := range p.Status.Conditions {
-		if (c.Type == core.PersistentVolumeClaimResizing || c.Type == core.PersistentVolumeClaimFileSystemResizePending) && c.Status == core.ConditionTrue {
+		if strings.Contains(string(c.Type), "Resize") && c.Status != core.ConditionFalse {
 			return true
 		}
 	}

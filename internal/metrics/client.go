@@ -116,6 +116,10 @@ func (c *Client) query(ctx context.Context, q string, at time.Time) ([]sample, e
 		if len(r.Value) != 2 {
 			return nil, fmt.Errorf("invalid metric sample")
 		}
+		var evaluated float64
+		if json.Unmarshal(r.Value[0], &evaluated) != nil || math.IsNaN(evaluated) || math.IsInf(evaluated, 0) || evaluated <= 0 || math.Abs(evaluated-float64(at.Unix())) > 2 {
+			return nil, fmt.Errorf("invalid evaluation timestamp")
+		}
 		var value string
 		if json.Unmarshal(r.Value[1], &value) != nil {
 			return nil, fmt.Errorf("invalid metric value")
@@ -159,8 +163,8 @@ func (c *Client) Snapshot(ctx context.Context) (Snapshot, error) {
 	for _, v := range values {
 		ns, n := v.labels["namespace"], v.labels["persistentvolumeclaim"]
 		name := v.labels["__name__"]
-		if ns == "" || n == "" {
-			continue
+		if ns == "" || n == "" || v.labels["instance"] == "" {
+			return s, fmt.Errorf("missing metric identity labels")
 		}
 		st, ok := timestamps[name]
 		if !ok {
@@ -204,7 +208,7 @@ func (s Snapshot) Volume(ns, name string, inodes bool, created time.Time) (Volum
 		nums := map[string]int64{}
 		for _, n := range need {
 			r, ok := g[n]
-			if !ok || r.at.IsZero() || r.at.Before(created) || s.now.Sub(r.at) > s.maxAge || r.at.After(s.now.Add(5*time.Second)) || r.value < 0 || r.value >= float64(math.MaxInt64) {
+			if !ok || r.at.IsZero() || r.at.Before(created) || s.now.Sub(r.at) > s.maxAge || r.at.After(s.now.Add(5*time.Second)) || r.value < 0 || r.value >= float64(math.MaxInt64) || math.Trunc(r.value) != r.value {
 				return v, fmt.Errorf("missing, stale or invalid metrics")
 			}
 			if r.at.Before(earliest) {
@@ -251,4 +255,18 @@ func Expanded(v Volume, before, target, priorRequest int64, requested time.Time)
 	}
 	delta := target - priorRequest
 	return v.Capacity > before && v.Capacity-before >= delta-delta/5
+}
+
+// IdentitySafe checks for continuously exported pre-creation series. Any such
+// series is evidence of name reuse and requires an operator UID acknowledgement.
+func (c *Client) IdentitySafe(ctx context.Context, ns, name string, created time.Time) (bool, error) {
+	if created.IsZero() {
+		return false, fmt.Errorf("missing PVC creation time")
+	}
+	selector := c.Selector + ",namespace=" + strconv.Quote(ns) + ",persistentvolumeclaim=" + strconv.Quote(name)
+	rows, e := c.query(ctx, "kubelet_volume_stats_capacity_bytes{"+selector+"}", created.Add(-time.Second))
+	if e != nil {
+		return false, e
+	}
+	return len(rows) == 0, nil
 }

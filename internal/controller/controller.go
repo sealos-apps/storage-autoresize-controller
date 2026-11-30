@@ -11,6 +11,8 @@ import (
 	storage "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -100,9 +102,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	if !r.inScope(req.Namespace) {
 		return ctrl.Result{}, nil
 	}
+	raw := &unstructured.Unstructured{}
+	raw.SetAPIVersion("v1")
+	raw.SetKind("PersistentVolumeClaim")
 	p := &core.PersistentVolumeClaim{}
-	if e := r.Reader.Get(ctx, req.NamespacedName, p); e != nil {
-		return result, client.IgnoreNotFound(e)
+	if e := r.Reader.Get(ctx, req.NamespacedName, raw); e != nil {
+		if apierrors.IsNotFound(e) {
+			return ctrl.Result{}, nil
+		}
+		return result, e
+	}
+	if e := runtime.DefaultUnstructuredConverter.FromUnstructured(raw.Object, p); e != nil {
+		return result, fmt.Errorf("decode PVC: %w", e)
 	}
 	if !p.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
@@ -135,7 +146,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	if request <= 0 || capacity <= 0 {
 		return report("Unsupported", "missing native storage capacity", nil, 0)
 	}
-	if nativeBusy(p) {
+	legacy, _, _ := unstructured.NestedString(raw.Object, "status", "resizeStatus")
+	if nativeBusy(p) || legacy != "" {
 		return report("Resizing", "waiting for native expansion or allocated-resource recovery", nil, 0)
 	}
 	volume, e := r.Volumes.Volume(ctx, p, pol.Inodes > 0)
@@ -200,7 +212,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	// Admission races and response loss are retried only after a fresh read next reconcile.
 	if e != nil {
 		if apierrors.IsForbidden(e) && strings.Contains(strings.ToLower(e.Error()), "exceeded quota") {
-			return result, nil
+			fresh := &core.PersistentVolumeClaim{}
+			if readErr := r.Reader.Get(ctx, req.NamespacedName, fresh); readErr == nil {
+				p = fresh
+				_ = r.write(ctx, p, "QuotaBlocked", "quota admission rejected the expansion; waiting for a fresh evaluation", nil, 0)
+			}
+			return ctrl.Result{}, e
 		}
 		return result, e
 	}
