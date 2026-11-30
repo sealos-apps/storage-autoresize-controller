@@ -232,7 +232,7 @@ jobs:
           make prepare-cluster-image IMAGE="$CONTROLLER_IMAGE:$IMAGE_TAG"
           sudo sealos login -u "$GHCR_USERNAME" -p "$GHCR_TOKEN" ghcr.io
           cd deploy
-          sudo sealos registry save --registry-dir="registry_$IMAGE_ARCH" --arch "$IMAGE_ARCH" .
+          sudo sealos registry save --registry-dir="registry_$IMAGE_ARCH" --arch "$IMAGE_ARCH" --images="$CONTROLLER_IMAGE:$IMAGE_TAG" .
       - uses: docker/setup-buildx-action@v3
       - name: Build and push Sealos cluster image
         uses: docker/build-push-action@v6

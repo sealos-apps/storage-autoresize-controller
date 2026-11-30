@@ -13,3 +13,4 @@ deploy/rendered/
 *.tar
 *.tar.gz
 __pycache__/
+deploy/manifests/

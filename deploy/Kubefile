@@ -1,6 +1,7 @@
 FROM scratch
 ARG TARGETARCH
 COPY registry_${TARGETARCH} registry
+COPY manifests manifests
 COPY entrypoint.sh entrypoint.sh
 COPY render.py render.py
 COPY rendered/image.json image.json

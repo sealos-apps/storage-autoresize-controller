@@ -173,6 +173,11 @@ def main():
     if args.action == "prepare":
         dest = Path(args.output or here / "rendered")
         dest.mkdir(parents=True, exist_ok=True)
+        manifests = dest.parent / "manifests"
+        manifests.mkdir(parents=True, exist_ok=True)
+        deployment = next(r for r in resources if r["kind"] == "Deployment")
+        # JSON is valid YAML; a single Deployment under manifests is recognized by Sealos.
+        (manifests / "controller.yaml").write_text(json.dumps(deployment, indent=2)+"\n")
         (dest / "image.json").write_text(json.dumps({"image": image})+"\n")
         (dest / "resources.json").write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": resources}, indent=2)+"\n")
         return
