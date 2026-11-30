@@ -17,7 +17,7 @@ with optional Sealos Storage Manager integration and no custom resource definiti
 - 可与 Storage Manager 联合部署，由其提供策略配置、状态和事件展示。
 - 根据可用空间或可用 inode 阈值触发扩容，支持固定容量或百分比增量及容量上限。
 - 明确区分扩容请求已提交、底层扩容进行中和文件系统扩容完成。
-- 为多租户环境提供平台限制，并支持可选的 Sealos 账户配额集成。
+- 为多租户环境提供容量限制，遵守 namespace 上的 Kubernetes ResourceQuota 存储配额。
 - 最终以 Sealos 集群镜像交付，覆盖独立安装和联合安装两种方式。
 
 与 HPA 类似，本项目通过指标驱动控制循环；调整对象是 PVC 的容量请求。
@@ -56,6 +56,10 @@ API、Encore runtime、浏览器会话或用户是否打开页面。Storage Mana
 
 Controller 将拥有独立的 Deployment、ServiceAccount、RBAC、配置、健康检查和
 leader election。联合安装时应支持复用已有 Controller，避免两个独立安装实例重复管理同一 PVC。
+
+首版只交付独立 Controller。Storage Manager UI 和联合安装属于后续独立阶段，
+不作为首版发布依赖。设计与开发里程碑见
+[独立 Controller 设计草案](docs/superpowers/specs/2026-11-30-standalone-controller-design.md)。
 
 ## Annotation 契约
 
@@ -106,8 +110,11 @@ metadata:
 - 指标源聚合多个集群时，需要限定集群范围；同一 PVC 的多份采样需要明确聚合规则。
 - 扩容中不得持续叠加新的容量请求；需要处理冷却时间、并发修改、人工扩容和重启恢复。
 - PVC 策略受平台限制和 Kubernetes ResourceQuota 等约束；用户配置不能突破平台限制。
-- Sealos 账户配额属于可选集成；启用后查询失败应阻止扩容，不得静默降级绕过检查。
-- 后台配额认证必须独立于浏览器用户会话；不得将用户 Token 写入 annotations。
+- Sealos 环境使用 namespace 上的原生 `requests.storage` 配额，不接入账户服务或用户 Token。
+- 扩容前检查增量是否符合相关 ResourceQuota；API Server 的 quota admission 是最终约束，
+  不能把本地读取的剩余额度当作已预留额度，也不修改配额对象。
+- 配额读取失败或适用配额的使用量尚未就绪时阻止扩容；没有存储配额的 namespace
+  仍受显式启用、PVC 上限和配置的平台上限约束。
 - 自动扩容不依赖创建临时 File Browser Pod，也不通过挂载用户 PVC 来探测空间。
 
 ## 交付方式
@@ -158,7 +165,7 @@ ghcr.io/sealos-apps/storage-autoresize-controller/storage-autoresize-controller-
 ## 开发与验收约定
 
 - 每项功能明确验收条件，完成本地测试、真实集群验证及受影响流程回归。
-- 覆盖独立部署和联合部署，包括关闭 Storage Manager 后 Controller 继续工作的场景。
+- 首版在不安装 Storage Manager 的情况下验收独立部署；UI 和联合安装阶段再补充相关回归。
 - 覆盖阈值、上限、配额拒绝、指标异常、扩容失败、并发冲突、重启恢复和重复扩容保护。
 - 验证 Sealos 集群镜像的实际安装、升级和运行流程，不能仅以构建成功作为验收。
 - 小步提交有效改动，保留原因和验证记录，清理无用代码及临时调试内容。
