@@ -31,34 +31,34 @@
 **Files:** deploy/charts/storage-autoresize-controller/{Chart.yaml,values.yaml,values.schema.json,templates/*}; deploy/render.py adapter render/prepare; Makefile; local chart tests.
 **Interfaces:** render(settings,image, release=APP) returns Helm-rendered JSON resources. Runtime config remains current JSON schema; Namespace and Lease excluded from chart. image.json remains exact cached reference.
 
-- [ ] Write local Helm render assertions for all/restricted RBAC, source/CA mounts, protected annotations, stable selector and no owned storage/Lease; observe missing chart RED.
-- [ ] Implement chart templates/defaults/schema and render/prepare through helm template; remove Python resource builder.
-- [ ] Run helm lint, chart tests, make verify/deploy-verify GREEN; commit explicit production files only.
+- [x] Write local Helm render assertions for all/restricted RBAC, source/CA mounts, protected annotations, stable selector and no owned storage/Lease; observe missing chart RED.
+- [x] Implement chart templates/defaults/schema and render/prepare through helm template; remove Python resource builder.
+- [x] Run helm lint, chart tests, make verify/deploy-verify GREEN; commit explicit production files only.
 
 ### Task 2: Helm lifecycle and migration
 
 **Files:** deploy/render.py orchestration; deploy/entrypoint.sh; local CLI/migration tests.
 **Interfaces:** installation preflight consumes rendered resource metadata and preserved ConfigMap inventory. Legacy snapshot chart mode provides exact baseline; Helm status/get values/get manifest identify current release; uninstall invokes protected Helm + UID deletion.
 
-- [ ] Add tests for migration ownership/UID checks, baseline-to-upgrade order, unchanged Lease, failure inventory, protected cleanup, values precedence and Helm 3/4 flags; observe RED.
-- [ ] Implement requested orchestration, environment aliases and optional values files, preserving standalone configuration and external resources.
-- [ ] Run full local tests/race, shellcheck, deploy checks GREEN; commit coherent installer change.
+- [x] Add tests for migration ownership/UID checks, baseline-to-upgrade order, unchanged Lease, failure inventory, protected cleanup, values precedence and Helm 3/4 flags; observe RED.
+- [x] Implement requested orchestration, environment aliases and optional values files, preserving standalone configuration and external resources.
+- [x] Run full local tests/race, shellcheck, deploy checks GREEN; commit coherent installer change.
 
 ### Task 3: Sealos/CI and deployment documentation
 
 **Files:** deploy/Kubefile; .github/workflows/images.yml; README.md; AGENTS.md; local packaging tests.
 **Interfaces:** built image contains charts, installer and image.json; CI installs Helm before chart preparation. Existing architecture/cache validation remains authoritative.
 
-- [ ] Add local package-input checks; update Kubefile/CI with Helm setup and chart lint/template gates.
-- [ ] Document Helm release/values precedence, migration, protected uninstall and standalone requirements.
-- [ ] Run actionlint, shellcheck, make verify/deploy-verify and diff checks; commit and build dual-architecture cluster images via existing CI.
+- [x] Add local package-input checks; update Kubefile/CI with Helm setup and chart lint/template gates.
+- [x] Document Helm release/values precedence, migration, protected uninstall and standalone requirements.
+- [x] Run actionlint, shellcheck, make verify/deploy-verify and diff checks; commit and build dual-architecture cluster images via existing CI.
 
 ### Task 4: Cluster acceptance, fresh review and handoff
 
 **Files:** docs/delivery/2026-12-01-helm-acceptance.md; local-only logs/fixtures.
 **Interfaces:** exact cluster image from Task 3, real legacy installation and unchanged application data in designated cluster.
 
-- [ ] Verify archive caches/ELF and both binary scans; migrate through sealos run; verify Helm history/ownership and data/Lease identities.
-- [ ] Exercise upgrade, invalid-config rollback, source/CA/scope changes, protected uninstall/reinstall, foreign/UID guards and no-Prometheus expansion/quota/checksum regression.
-- [ ] Dispatch fresh whole-branch reviewer; reproduce/fix important findings with RED/GREEN; rerun affected checks.
-- [ ] Record exact image digests/commands/results/gaps, update PR scope and retain healthy native-mode Helm deployment.
+- [x] Verify archive caches/ELF and both binary scans; migrate through sealos run; verify Helm history/ownership and data/Lease identities.
+- [x] Exercise upgrade, invalid-config rollback, source/CA/scope changes, protected uninstall/reinstall, foreign/UID guards and no-Prometheus expansion/quota/checksum regression.
+- [x] Dispatch fresh whole-branch reviewer; reproduce/fix important findings with RED/GREEN; rerun affected checks.
+- [x] Record exact image digests/commands/results/gaps, update PR scope and retain healthy native-mode Helm deployment.

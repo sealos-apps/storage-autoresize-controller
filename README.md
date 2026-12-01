@@ -328,6 +328,10 @@ controller:
   interval: 30s
 ```
 
+Sealos can retain prior `--env`/`--cmd` values. Pass `ACTION=install` and the intended
+`INSTALL_NAMESPACE` explicitly when returning from uninstall or a different test
+installation.
+
 Upgrade by running the next cluster image with the same release/namespace. The
 first upgrade from the old YAML installer validates recorded ownership and UIDs,
 then records an exact working Helm baseline before applying the new chart. The
