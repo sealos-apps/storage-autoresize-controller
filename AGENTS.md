@@ -8,6 +8,11 @@
 - Final delivery must be a Sealos cluster image containing the exact runtime
   image cache and installation entrypoint. Containers, charts or YAML alone do
   not satisfy delivery. Exercise actual cluster-image install/update/uninstall.
+- Embed the native Helm chart and install through Helm 3/4. Do not restore a
+  parallel kubectl-apply resource builder. Keep the Lease outside Helm, migrate
+  legacy resources through a working snapshot baseline, and retain protected
+  manifests plus UID-precondition cleanup for Sealos uninstall. Normal values
+  must never enable internal legacyObjects. Run one installer at a time.
 - Test against the designated hosts `192.168.129.31` and `192.168.129.30`. Keep
   credentials and kubeconfigs in ignored local files; never print or commit them.
 - Define acceptance checks, run local and real-cluster regression tests, and

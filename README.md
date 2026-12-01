@@ -260,9 +260,11 @@ sealos run <storage-autoresize-controller-cluster:tag> --env METRICS_SOURCE=prom
 There is no silent fallback between providers. An explicit source switch clears
 settings from the previous provider and establishes a fresh source baseline.
 
-The image contains the runtime image cache and standalone installation scripts.
-The host needs `kubectl`, `bash`, and Python 3; it does not need Sealos Cloud
-scripts. Default installation namespace is `storage-autoresize-system`, with two
+The image contains the exact runtime image cache, a native Helm chart and the
+standalone installation entrypoint. `sealos run` invokes `helm upgrade --install`
+using the embedded chart; no online chart repository or chart dependency is needed.
+The host needs Helm 3 or 4, `kubectl`, `bash`, and Python 3. It does not need Sealos
+Cloud scripts. Default installation namespace is `storage-autoresize-system`, with two
 replicas sharing one Lease. No StorageClass/PVC is enabled by installation.
 
 Use `--env '"WATCH_NAMESPACES=tenant-a,tenant-b"'` for restricted operation: both cache
@@ -274,7 +276,9 @@ remain cluster-read-only. Native mode also grants Node/PV GET and nodes/stats GE
 plus Pod get/list only in watched namespaces. It grants no nodes/proxy, exec or
 Secret-read access. Node statistics and bound PV metadata are cluster-scoped read
 surfaces even when PVC mutation is restricted. Scope changes require uninstall/reinstall to remove old
-RBAC. Incompatible overlapping installations are rejected by preflight.
+RBAC. Incompatible overlapping installations are rejected by preflight. Run only
+one administrative installation/update/uninstall at a time across releases;
+preflight does not serialize simultaneous installers in different namespaces.
 
 For non-default settings, place a JSON config on the installation host based on
 [deploy/config.example.json](deploy/config.example.json), then use
@@ -291,11 +295,57 @@ and/or `metricsTokenFile` in the config to `/etc/metrics-auth/<secret-key>`.
 Credentials are mounted and never fetched using Secret-read RBAC. HTTP redirects
 are rejected; bearer credentials are re-read to allow rotation.
 
-Upgrade by running the next cluster image with the same installation namespace.
+Helm release defaults to `storage-autoresize-controller`. Set `RELEASE_NAME` for a
+custom name and `INSTALL_NAMESPACE` (or `RELEASE_NAMESPACE`) for its namespace;
+when both namespace variables are present they must agree. Resource names remain
+stable, so a namespace supports one controller release. Do not rename an existing
+release in place. Inspect it with:
+
+```sh
+helm status storage-autoresize-controller -n storage-autoresize-system
+helm history storage-autoresize-controller -n storage-autoresize-system
+```
+
+For Helm values, use `HELM_VALUES_FILE=/absolute/path/values.yaml`. An optional
+`APP_VALUES_DIR` defaults to
+`/root/.sealos/cloud/values/apps/storage-autoresize-controller`; if present, its
+`*-values.yaml` files are loaded in sorted order. No directory is required.
+Precedence, from lowest to highest: chart defaults, retained Helm presentation
+values and current ConfigMap controller settings, sorted app files, explicit
+`HELM_VALUES_FILE`, `CONTROLLER_CONFIG` JSON, explicit environment overrides.
+The packaged runtime image and protected lifecycle flags always win. Do not put
+credentials into values or JSON: refer to user-managed mounted Secrets instead.
+For example:
+
+```yaml
+replicaCount: 2
+controller:
+  metricsSource: kubelet
+  namespaces: [tenant-a, tenant-b]
+  kubeletCAConfigMap: kubelet-serving-ca
+  interval: 30s
+```
+
+Upgrade by running the next cluster image with the same release/namespace. The
+first upgrade from the old YAML installer validates recorded ownership and UIDs,
+then records an exact working Helm baseline before applying the new chart. The
+Deployment selector and runtime Lease UID/spec are preserved. Existing Helm
+upgrades wait for readiness and roll back on failure (`HELM_TIMEOUT`, default
+`180s`). Runtime credential/CA validity remains subject to the health checks and
+real workflow acceptance. Internal `legacyObjects` is reserved for migration and
+is forced empty during ordinary Sealos installs.
+
 Uninstall using the installed image's `ACTION=uninstall` entrypoint (or
 `sealos run <cluster-image> --env ACTION=uninstall`). This removes the controller,
 its permissions and Lease; PVCs, StorageClasses, ResourceQuotas, namespace and
 configuration map remain. User policy and already submitted requests remain.
+The entrypoint validates all recorded UIDs before changing Helm state, retains
+Helm history, then deletes controller resources with UID preconditions. Interrupted
+cleanup can be retried. The Lease is removed only after the Deployment terminates.
+Sealos-managed chart resources use `helm.sh/resource-policy: keep`; raw
+`helm uninstall` intentionally leaves them in place. Use `ACTION=uninstall` for
+complete guarded cleanup. Direct chart deployments with `protectedResources:
+false` use ordinary Helm cleanup and are not the Sealos delivery acceptance path.
 
 ### Local verification and packaging
 
