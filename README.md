@@ -7,8 +7,9 @@ with optional Sealos Storage Manager integration and no custom resource definiti
 `resize.sealos.io/*` annotations 声明策略，根据文件系统剩余空间和 inode 指标，
 自动申请增加 PVC 容量。
 
-> 项目状态：现有 Prometheus 模式已完成指定集群验收；原生 kubelet 模式正在完成扩展验收。
-> 已有双架构产物、摘要与支持边界见 [CI 验收记录](docs/delivery/2026-11-30-ci-multiarch.md)。
+> 项目状态：原生 kubelet 与 Prometheus 模式已通过指定 amd64 集群验收，默认无需监控服务。
+> 双架构 Sealos 集群镜像、真实测试证据及支持边界见 [原生模式验收记录](docs/delivery/2026-12-01-native-acceptance.md)。
+> ARM64 已完成构建和静态产物验证，尚无实机验收。
 > Storage Manager UI 和联合安装尚未实现。
 
 ## 项目目标
@@ -264,8 +265,11 @@ The host needs `kubectl`, `bash`, and Python 3; it does not need Sealos Cloud
 scripts. Default installation namespace is `storage-autoresize-system`, with two
 replicas sharing one Lease. No StorageClass/PVC is enabled by installation.
 
-Use `--env WATCH_NAMESPACES=tenant-a,tenant-b` for restricted operation: both cache
-and PVC/Quota/Event permissions are scoped to those namespaces. StorageClasses
+Use `--env '"WATCH_NAMESPACES=tenant-a,tenant-b"'` for restricted operation: both cache
+and PVC/Quota/Event permissions are scoped to those namespaces. Sealos parses
+`--env` as CSV: quote the entire assignment for comma-containing namespace lists.
+Set `metricsSelector` in the JSON config so its embedded label quotes survive
+Sealos shell expansion. JSON configuration is recommended for complex values. StorageClasses
 remain cluster-read-only. Native mode also grants Node/PV GET and nodes/stats GET,
 plus Pod get/list only in watched namespaces. It grants no nodes/proxy, exec or
 Secret-read access. Node statistics and bound PV metadata are cluster-scoped read

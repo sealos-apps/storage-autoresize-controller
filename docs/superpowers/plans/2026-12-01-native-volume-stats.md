@@ -62,7 +62,7 @@
 
 **Interfaces:** Exact runtime image cached inside Sealos cluster image; scoped native install config with CA ConfigMap.
 
-- [ ] Build amd64/arm64 runtime and cluster images; validate cache blob digests/ELF and manifest architecture. Preserve GitHub CI behavior.
-- [ ] Install/update via cluster image; execute isolated live space/inode/multi-cycle writes, quota contention, leader restart, identity/source changes, failure and scope/ownership/preservation checks; retain timestamps, resource IDs and results.
-- [ ] Run final full quality gates, review branch with a fresh reviewer, fix important findings using RED/GREEN; rerun affected live regressions.
-- [ ] Record exact image tag/digest, test matrix and genuine remaining limits; commit coherent delivery evidence, leaving a healthy native-mode deployment.
+- [x] Build amd64/arm64 runtime and cluster images; validate cache blob digests/ELF and manifest architecture. Preserve GitHub CI behavior.
+- [x] Install/update via cluster image; execute isolated live space/inode/multi-cycle writes, quota contention, leader restart, identity/source changes, failure and scope/ownership/preservation checks; retain timestamps, resource IDs and results.
+- [x] Run final full quality gates, review branch with a fresh reviewer, fix important findings using RED/GREEN; rerun affected live regressions.
+- [x] Record exact image tag/digest, test matrix and genuine remaining limits; commit coherent delivery evidence, leaving a healthy native-mode deployment.
