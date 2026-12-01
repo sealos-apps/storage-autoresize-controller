@@ -31,12 +31,15 @@
 - Preserve native legacy/current resize recovery fields; incomplete or failed
   resizing blocks additional requests. Completion requires native and post-request
   filesystem evidence followed by a successfully persisted cooldown timestamp.
-- Pair metrics by full source labels, require valid original scrape timestamps,
+- Native mode uses verified kubelet HTTPS with nodes/stats GET, never nodes/proxy.
+  Join current Pod/PV/PVC UIDs; require Pod creation strictly after PVC creation.
+  Retain native measurement times and require every active mount source.
+- In Prometheus mode, pair metrics by full source labels, require valid original scrape timestamps,
   and fail closed on missing/stale/conflicting/malformed observations.
 - A scrape timestamp does not identify the CSI measurement. Historical series
   predating PVC creation block auto-resize. Never automatically manufacture the
   administrator's `metrics-identity=<PVC UID>` acknowledgement.
-- Require explicit single-cluster metrics scope or cluster label matching. Verify
+- Prometheus mode requires explicit single-cluster metrics scope or cluster label matching. Verify
   TLS; bearer credentials require HTTPS and come from mounted Secret files.
 - Namespace configuration must scope both cache and RBAC. Overlapping independent
   leases are forbidden. Installation owns labelled resources and records their

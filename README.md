@@ -7,8 +7,8 @@ with optional Sealos Storage Manager integration and no custom resource definiti
 `resize.sealos.io/*` annotations 声明策略，根据文件系统剩余空间和 inode 指标，
 自动申请增加 PVC 容量。
 
-> 项目状态：独立 Controller 已通过指定 amd64 集群验收；CI 已发布 amd64/arm64 Sealos 集群镜像，
-> 并完成 CI amd64 产物部署。产物、摘要与支持边界见 [CI 验收记录](docs/delivery/2026-11-30-ci-multiarch.md)。
+> 项目状态：现有 Prometheus 模式已完成指定集群验收；原生 kubelet 模式正在完成扩展验收。
+> 已有双架构产物、摘要与支持边界见 [CI 验收记录](docs/delivery/2026-11-30-ci-multiarch.md)。
 > Storage Manager UI 和联合安装尚未实现。
 
 ## 项目目标
@@ -27,7 +27,7 @@ with optional Sealos Storage Manager integration and no custom resource definiti
 ## 工作方式
 
 ```text
-PVC / StorageClass annotations + Prometheus-compatible metrics
+PVC / StorageClass annotations + kubelet Summary / Prometheus metrics
                               |
                               v
                 storage-autoresize-controller
@@ -107,7 +107,8 @@ metadata:
 ## 运行条件与保护边界
 
 - 首期面向已绑定的 Filesystem PVC；StorageClass 必须允许扩容，CSI 驱动必须支持扩容。
-- 使用 Prometheus / VictoriaMetrics 等兼容指标服务，实际采集能力需要在目标集群验证。
+- 默认直接读取 kubelet 原生卷统计，无需 Prometheus、VictoriaMetrics 或 metrics-server。
+  CSI 必须提供文件系统统计；也可显式选择兼容 Prometheus 的数据源。
 - 指标缺失、过期、来源不明确或存在无法解释的容量差异时，暂停自动扩容并提供原因。
 - 指标源聚合多个集群时，需要限定集群范围；同一 PVC 的多份采样需要明确聚合规则。
 - 扩容中不得持续叠加新的容量请求；需要处理冷却时间、并发修改、人工扩容和重启恢复。
@@ -210,14 +211,48 @@ of kubelet metric identity and filesystem capacity tolerance.
 
 ### Sealos cluster image installation
 
-Install the **cluster image** built by the workflow, providing the address of a
-single-cluster Prometheus-compatible endpoint:
+Install the **cluster image** built by the workflow. Fresh installations default
+to native kubelet statistics and require no monitoring service:
 
 ```sh
-sealos run <storage-autoresize-controller-cluster:tag> \
-  --env METRICS_URL=http://prometheus.monitoring.svc:9090 \
-  --env METRICS_SINGLE_CLUSTER=true
+sealos run <storage-autoresize-controller-cluster:tag> --env METRICS_SOURCE=kubelet
 ```
+
+The controller connects to each consumer node's InternalIP and advertised kubelet
+port, verifies its serving certificate against the Kubernetes CA, and authenticates
+with its ServiceAccount. A certificate must identify the NodeName or selected IP.
+If kubelet serving certificates use different roots, create a user-managed CA
+ConfigMap in the installation namespace (key `ca.crt`):
+
+```sh
+kubectl create namespace storage-autoresize-system --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n storage-autoresize-system create configmap kubelet-serving-ca --from-file=ca.crt=/path/to/trusted-kubelet-ca-bundle.crt
+sealos run <storage-autoresize-controller-cluster:tag> --env METRICS_SOURCE=kubelet --env KUBELET_CA_CONFIGMAP=kubelet-serving-ca
+```
+
+Never disable TLS verification. Kubelet token authentication and Webhook
+authorization must be enabled, and controller Pods must reach kubelet HTTPS.
+The CA ConfigMap remains user-owned and survives uninstall. CA changes require a
+controller rollout; ServiceAccount token rotation is handled by client-go.
+
+Native mode requires current Running Pods using direct PVC volumes. It checks
+Pod UID, volume name, PVC reference, bound PV ClaimRef UID and original measurement
+time. Unmounted volumes, unsupported CSI statistics, missing sources or stale
+measurements wait without expansion. **A consumer Pod must be created strictly
+after its PVC; equal second-resolution timestamps cannot prove mount identity.**
+If that boundary is hit, recreate the consumer Pod after the PVC exists; the
+controller never restarts user Pods. Generic ephemeral volumes and Block mode are
+not native auto-resize targets. CSI-internal statistics cache age cannot be
+independently established beyond the kubelet's reported measurement time.
+
+Existing URL-based installations retain Prometheus mode. Select it explicitly:
+
+```sh
+sealos run <storage-autoresize-controller-cluster:tag> --env METRICS_SOURCE=prometheus --env METRICS_URL=http://prometheus.monitoring.svc:9090 --env METRICS_SINGLE_CLUSTER=true
+```
+
+There is no silent fallback between providers. An explicit source switch clears
+settings from the previous provider and establishes a fresh source baseline.
 
 The image contains the runtime image cache and standalone installation scripts.
 The host needs `kubectl`, `bash`, and Python 3; it does not need Sealos Cloud
@@ -226,7 +261,10 @@ replicas sharing one Lease. No StorageClass/PVC is enabled by installation.
 
 Use `--env WATCH_NAMESPACES=tenant-a,tenant-b` for restricted operation: both cache
 and PVC/Quota/Event permissions are scoped to those namespaces. StorageClasses
-remain cluster-read-only. Scope changes require uninstall/reinstall to remove old
+remain cluster-read-only. Native mode also grants Node/PV GET and nodes/stats GET,
+plus Pod get/list only in watched namespaces. It grants no nodes/proxy, exec or
+Secret-read access. Node statistics and bound PV metadata are cluster-scoped read
+surfaces even when PVC mutation is restricted. Scope changes require uninstall/reinstall to remove old
 RBAC. Incompatible overlapping installations are rejected by preflight.
 
 For non-default settings, place a JSON config on the installation host based on
@@ -236,7 +274,7 @@ preserved across upgrades; explicit environment values override it. A changed
 configuration rolls out the Pods automatically. `INSTALL_NAMESPACE` must match
 `leaderNamespace` when using a custom namespace.
 
-Declare `singleCluster: true` only for a dedicated endpoint; shared endpoints require a cluster equality matcher. Historical series in the 24 hours preceding PVC creation block resizing even after cooldown. After verifying volume identity and measurements, an administrator may set `resize.sealos.io/metrics-identity=<current PVC UID>`; never copy that acknowledgement to another PVC.
+In Prometheus mode, declare `singleCluster: true` only for a dedicated endpoint; shared endpoints require a cluster equality matcher. Historical series in the 24 hours preceding PVC creation block resizing even after cooldown. After verifying volume identity and measurements, an administrator may set `resize.sealos.io/metrics-identity=<current PVC UID>`; never copy that acknowledgement to another PVC.
 
 HTTPS validates certificates. Bearer authentication requires HTTPS. For private CAs or bearer auth, create a Secret in
 the installation namespace, set `METRICS_SECRET=<name>`, and set `metricsCAFile`

@@ -11,7 +11,7 @@ import sys
 
 APP = "storage-autoresize-controller"
 DEFAULTS = {
-    "singleCluster": False, "metricsURL": "", "metricsSelector": 'job="kubelet",metrics_path="/metrics"',
+    "singleCluster": False, "metricsURL": "", "metricsSelector": "",
     "interval": "1m", "maxMetricAge": "2m", "maxSampleSkew": "30s",
     "httpTimeout": "5s", "identityWindow": "5m", "namespaces": [],
     "leaderNamespace": "storage-autoresize-system", "leaderID": APP,
@@ -32,8 +32,28 @@ def metadata(name, namespace=None, owner=None):
         obj["namespace"] = namespace
     return obj
 
+def source(c):
+    return c.get("metricsSource") or ("prometheus" if c.get("metricsURL") else "kubelet")
+
+def merge_settings(c, updates):
+    # An explicit source switch discards settings belonging to the old source.
+    if updates.get("metricsSource") and updates["metricsSource"] != source(c):
+        keys = ("metricsURL", "metricsSelector", "metricsCAFile", "metricsTokenFile", "metricsSecret", "singleCluster") if updates["metricsSource"] == "kubelet" else ("kubeletCAFile", "kubeletCAConfigMap")
+        for key in keys:
+            c.pop(key, None)
+    c.update(updates)
+
 def render(settings, image):
     c = dict(DEFAULTS, **settings)
+    mode = source(c)
+    if mode not in ("kubelet", "prometheus"):
+        raise ValueError("metricsSource must be kubelet or prometheus")
+    if mode == "prometheus" and not c["metricsSelector"]:
+        c["metricsSelector"] = 'job="kubelet",metrics_path="/metrics"'
+    if mode == "kubelet" and (c.get("metricsURL") or c.get("metricsSelector") or c.get("singleCluster") or c.get("metricsSecret") or c.get("metricsCAFile") or c.get("metricsTokenFile")):
+        raise ValueError("kubelet source cannot use Prometheus configuration")
+    if mode == "prometheus" and (c.get("kubeletCAFile") or c.get("kubeletCAConfigMap")):
+        raise ValueError("prometheus source cannot use kubelet configuration")
     ns = c["leaderNamespace"]
     if not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", ns):
         raise ValueError("invalid installation namespace")
@@ -57,24 +77,34 @@ def render(settings, image):
     quota = {"apiGroups": [""], "resources": ["resourcequotas"], "verbs": ["get", "list", "watch"]}
     events = {"apiGroups": [""], "resources": ["events"], "verbs": ["create", "patch"]}
     sc = {"apiGroups": ["storage.k8s.io"], "resources": ["storageclasses"], "verbs": ["get", "list", "watch"]}
-    rules = [sc] if c["namespaces"] else [sc, pvc, quota, events]
+    pods = {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list"]}
+    namespace_rules = [pvc, quota, events] + ([pods] if mode == "kubelet" else [])
+    rules = [sc] + ([] if c["namespaces"] else namespace_rules)
+    if mode == "kubelet":
+        rules += [{"apiGroups": [""], "resources": ["nodes", "persistentvolumes"], "verbs": ["get"]},
+                  {"apiGroups": [""], "resources": ["nodes/stats"], "verbs": ["get"]}]
     add("ClusterRole", name, {"rules": rules}, api="rbac.authorization.k8s.io/v1")
     subject = [{"kind": "ServiceAccount", "name": APP, "namespace": ns}]
     def binding(kind, role, namespace=None):
         add(kind, name, {"roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": role, "name": name}, "subjects": subject}, namespace, "rbac.authorization.k8s.io/v1")
     binding("ClusterRoleBinding", "ClusterRole")
     for watch in c["namespaces"]:
-        add("Role", name, {"rules": [pvc, quota, events]}, watch, "rbac.authorization.k8s.io/v1")
+        add("Role", name, {"rules": namespace_rules}, watch, "rbac.authorization.k8s.io/v1")
         binding("RoleBinding", "Role", watch)
     add("Role", APP+"-leader", {"rules": [{"apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "verbs": ["get", "list", "watch", "create", "update", "patch"]}, events]}, ns, "rbac.authorization.k8s.io/v1")
     add("RoleBinding", APP+"-leader", {"roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": APP+"-leader"}, "subjects": subject}, ns, "rbac.authorization.k8s.io/v1")
     add("Lease", c["leaderID"], api="coordination.k8s.io/v1", namespace=ns)
-    runtime = {k: v for k, v in c.items() if k not in ("metricsSecret",)}
+    if c.get("kubeletCAConfigMap"):
+        c["kubeletCAFile"] = "/etc/kubelet-ca/ca.crt"
+    runtime = {k: v for k, v in c.items() if k not in ("metricsSecret", "kubeletCAConfigMap")}
     config_data = json.dumps(runtime, sort_keys=True, indent=2)
     cm = add("ConfigMap", APP, {"data": {"config.json": config_data}}, ns)
-    cm["metadata"]["annotations"] = {"resize.sealos.io/metrics-secret": c.get("metricsSecret", "")}
+    cm["metadata"]["annotations"] = {"resize.sealos.io/metrics-secret": c.get("metricsSecret", ""), "resize.sealos.io/kubelet-ca-configmap": c.get("kubeletCAConfigMap", "")}
     volumes = [{"name": "config", "configMap": {"name": APP}}]
     mounts = [{"name": "config", "mountPath": "/etc/storage-autoresize", "readOnly": True}]
+    if c.get("kubeletCAConfigMap"):
+        volumes.append({"name": "kubelet-ca", "configMap": {"name": c["kubeletCAConfigMap"], "items": [{"key": "ca.crt", "path": "ca.crt"}]}})
+        mounts.append({"name": "kubelet-ca", "mountPath": "/etc/kubelet-ca", "readOnly": True})
     if c.get("metricsSecret"):
         volumes.append({"name": "metrics-auth", "secret": {"secretName": c["metricsSecret"]}})
         mounts.append({"name": "metrics-auth", "mountPath": "/etc/metrics-auth", "readOnly": True})
@@ -135,6 +165,7 @@ def main():
         if existing:
             c.update(json.loads(existing["data"]["config.json"]))
             c["metricsSecret"] = existing["metadata"].get("annotations", {}).get("resize.sealos.io/metrics-secret", "")
+            c["kubeletCAConfigMap"] = existing["metadata"].get("annotations", {}).get("resize.sealos.io/kubelet-ca-configmap", "")
     if args.action == "uninstall":
         if not existing:
             raise ValueError("no recorded installation; refusing uninstall")
@@ -156,8 +187,10 @@ def main():
         print("Controller uninstalled; user storage and configuration preserved")
         return
     if args.config:
-        c.update(json.loads(Path(args.config).read_text()))
-    for env, key in [("METRICS_URL", "metricsURL"), ("METRICS_SELECTOR", "metricsSelector"), ("METRICS_SECRET", "metricsSecret")]:
+        merge_settings(c, json.loads(Path(args.config).read_text()))
+    if "METRICS_SOURCE" in os.environ:
+        merge_settings(c, {"metricsSource": os.environ["METRICS_SOURCE"]})
+    for env, key in [("KUBELET_CA_CONFIGMAP", "kubeletCAConfigMap"), ("METRICS_URL", "metricsURL"), ("METRICS_SELECTOR", "metricsSelector"), ("METRICS_SECRET", "metricsSecret")]:
         if env in os.environ:
             c[key] = os.environ[env]
     if "METRICS_SINGLE_CLUSTER" in os.environ:
@@ -181,7 +214,7 @@ def main():
         (dest / "image.json").write_text(json.dumps({"image": image})+"\n")
         (dest / "resources.json").write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": resources}, indent=2)+"\n")
         return
-    if not c["metricsURL"]:
+    if source(c) == "prometheus" and not c.get("metricsURL"):
         raise ValueError("set METRICS_URL or provide --config with metricsURL")
     # Administrative preflight: runtime service account does not list Deployments.
     deployments = json.loads(kubectl("get", "deployments", "-A", "-l", "app.kubernetes.io/name="+APP, "-o", "json"))["items"]
