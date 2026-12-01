@@ -1,3 +1,4 @@
+{{ printf "# Kubernetes JSON documents (YAML subset)\n" }}
 {{- if not .Values.legacyObjects -}}
 {{- $c := include "resize.config" . | fromJson -}}
 {{- $app := "storage-autoresize-controller" -}}

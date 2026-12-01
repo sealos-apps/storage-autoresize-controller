@@ -331,7 +331,10 @@ first upgrade from the old YAML installer validates recorded ownership and UIDs,
 then records an exact working Helm baseline before applying the new chart. The
 Deployment selector and runtime Lease UID/spec are preserved. Existing Helm
 upgrades wait for readiness and roll back on failure (`HELM_TIMEOUT`, default
-`180s`). Runtime credential/CA validity remains subject to the health checks and
+`180s`). A first install has no working revision to restore: a failure retains its
+failed Helm revision and protected resources so a corrected retry or guarded
+uninstall can recover. Only a verified completed uninstall retires old resource
+UIDs and permits a different watch scope on reinstall. Runtime credential/CA validity remains subject to the health checks and
 real workflow acceptance. Internal `legacyObjects` is reserved for migration and
 is forced empty during ordinary Sealos installs.
 

@@ -213,7 +213,7 @@ def ensure_lease(obj, owner):
     return json.loads(kubectl("create", "-f", "-", "-o", "json", data=json.dumps(obj)))
 
 
-def upgrade_flags():
+def upgrade_flags(initial=False):
     version = helm("version", "--short")
     match = re.match(r"v([34])\.", version)
     if not match:
@@ -221,19 +221,23 @@ def upgrade_flags():
     timeout = os.environ.get("HELM_TIMEOUT", "180s")
     if not re.fullmatch(r"[1-9][0-9]*(s|m|h)", timeout):
         raise ValueError("HELM_TIMEOUT must be a positive integer with s, m or h suffix")
-    return (["--atomic", "--wait"] if match[1] == "3" else ["--rollback-on-failure", "--wait=legacy"]) + ["--timeout", timeout]
+    wait = ["--wait"] if match[1] == "3" else ["--wait=legacy"]
+    # Atomic first-install cleanup purges history while protected objects survive.
+    # Keep a failed first revision so correction/guarded cleanup remain possible.
+    rollback = [] if initial else (["--atomic"] if match[1] == "3" else ["--rollback-on-failure"])
+    return rollback + wait + ["--timeout", timeout]
 
 
 def release_state(ns, release):
-    releases = json.loads(helm("list", "--all", "--namespace", ns, "--filter", "^"+release+"$", "-o", "json"))
+    releases = json.loads(helm("list", "--deployed", "--failed", "--pending", "--uninstalled", "--superseded", "--uninstalling", "--namespace", ns, "--filter", "^"+release+"$", "-o", "json"))
     return releases[0]["status"] if releases else None
 
 
-def upgrade(values, ns, release, files=(), overrides=None):
+def upgrade(values, ns, release, files=(), overrides=None, initial=False):
     with values_args(values, files, overrides) as args:
         print("Helm upgrade --install " + release + " in " + ns, flush=True)
         helm("upgrade", "--install", release, str(Path(__file__).resolve().parent / "charts" / APP),
-             "--namespace", ns, "--create-namespace", "--reset-values", *args, *upgrade_flags())
+             "--namespace", ns, "--create-namespace", "--reset-values", *args, *upgrade_flags(initial))
 
 
 def preflight(c, resources, ns, release, owner):
@@ -256,13 +260,18 @@ def preflight(c, resources, ns, release, owner):
 def verified_inventory(existing, resources, ns, release, owner):
     items = json.loads(existing["metadata"].get("annotations", {}).get("resize.sealos.io/inventory", "[]"))
     validate_inventory(items, resources)
+    recorded = {key(o): o for o in items}
     out = []
-    for item in items:
-        current = get_resource(item)
+    for ref in resources:
+        if ref["kind"] == "ConfigMap":
+            continue
+        current = get_resource(ref)
         if current:
             check_owned(current, owner)
             check_release_owner(current, ns, release)
-            check_uid(current, item)
+            if key(current) not in recorded:
+                raise ValueError("live resource missing from installation inventory; refusing operation")
+            check_uid(current, recorded[key(current)])
             out.append(current)
     return out
 
@@ -285,7 +294,7 @@ def record_inventory(resources, lease, ns, release, owner, prior=()):
             if key(current) in recorded:
                 check_uid(current, recorded[key(current)])
             items.append(identity(current, uid=True))
-    patch_metadata(cm, annotations={"resize.sealos.io/inventory": json.dumps(items)})
+    patch_metadata(cm, annotations={"resize.sealos.io/inventory": json.dumps(items), "resize.sealos.io/lifecycle": "installed"})
 
 
 def uninstall(existing, resources, ns, release, owner, state):
@@ -300,8 +309,8 @@ def uninstall(existing, resources, ns, release, owner, state):
             raise ValueError("Helm operation pending; resolve it before uninstall")
         if state != "uninstalled":
             helm("uninstall", release, "-n", ns, "--keep-history", "--timeout", "180s")
-    elif existing["metadata"].get("annotations", {}).get("meta.helm.sh/release-name"):
-        raise ValueError("Helm history missing; refusing uninstall")
+    # If no Helm history exists (legacy or interrupted adoption), there is no
+    # name-based Helm deletion to guard. Recorded UID cleanup remains safe.
     # Delete/wait for the controller before releasing its election Lease.
     ordered = sorted(objects, key=lambda o: {"Deployment": 0, "Lease": 2}.get(o["kind"], 1))
     for obj in ordered:
@@ -319,6 +328,9 @@ def uninstall(existing, resources, ns, release, owner, state):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("timed out waiting for owned resource deletion")
                 time.sleep(0.5)
+    cm = get_resource(existing)
+    check_uid(cm, existing)
+    patch_metadata(cm, annotations={"resize.sealos.io/lifecycle": "uninstalled"})
     print("Helm controller uninstalled; user storage and configuration preserved")
 
 
@@ -346,13 +358,23 @@ def main():
     values = {}
     previous = []
     prior_inventory = []
+    retired = False
     if existing:
         check_owned(existing, owner)
         check_release_owner(existing, ns, release)
         c.update(recorded_settings(existing))
         previous = render(c, "inventory:only", release) + [lease_object(c)]
-        verified_inventory(existing, previous, ns, release, owner)
-        prior_inventory = json.loads(existing["metadata"]["annotations"]["resize.sealos.io/inventory"])
+        prior_inventory = json.loads(existing["metadata"].get("annotations", {}).get("resize.sealos.io/inventory", "[]"))
+        if args.action == "install" and existing["metadata"].get("annotations", {}).get("resize.sealos.io/lifecycle") == "uninstalled":
+            validate_inventory(prior_inventory, previous)
+            if any(get_resource(o) for o in prior_inventory):
+                raise ValueError("completed uninstall has unexpected remaining resources; refusing reinstall")
+            prior_inventory = []
+            retired = True
+        else:
+            live = verified_inventory(existing, previous, ns, release, owner)
+            if args.action == "install" and len(live) != len(prior_inventory):
+                raise ValueError("incomplete active installation; complete uninstall before reinstall or scope change")
     if args.action != "prepare":
         state = release_state(ns, release)
         if state and state.startswith("pending-"):
@@ -402,6 +424,10 @@ def main():
         (dest / "image.json").write_text(json.dumps({"image": image})+"\n")
         (dest / "resources.json").write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": resources}, indent=2)+"\n")
         return
+    if existing and not retired:
+        old = recorded_settings(existing)
+        if old["namespaces"] != c["namespaces"] or old["leaderID"] != c["leaderID"]:
+            raise ValueError("changing watch scope or leader lease requires completed uninstall then reinstall")
     preflight(c, resources, ns, release, owner)
     # Existing Helm manifests must also satisfy the UID-cleanup contract.
     if state:
@@ -409,11 +435,16 @@ def main():
     namespace = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns}}
     if not get_resource(namespace):
         kubectl("create", "namespace", ns)
+    working_revision = state == "deployed"
+    if state == "failed":
+        history = json.loads(helm("history", release, "-n", ns, "-o", "json"))
+        working_revision = any(r["status"] in ("deployed", "superseded") for r in history)
     lease = ensure_lease(lease_object(c), owner)
     for recorded in prior_inventory:
         if key(recorded) == key(lease):
             check_uid(lease, recorded)
     try:
+        record_inventory(resources, lease, ns, release, owner, prior_inventory)
         old_deployment = next((o for o in previous if o["kind"] == "Deployment"), None)
         if not state and old_deployment and get_resource(old_deployment):
             live = verified_inventory(existing, previous, ns, release, owner)
@@ -428,8 +459,9 @@ def main():
                 check_owned(obj, owner)
                 check_release_owner(obj, ns, release)
                 patch_metadata(obj, labels={"app.kubernetes.io/managed-by": "Helm"}, annotations={"meta.helm.sh/release-name": release, "meta.helm.sh/release-namespace": ns, "helm.sh/resource-policy": "keep"})
-            upgrade({"legacyObjects": baseline, "protectedResources": True}, ns, release)
-        upgrade(values, ns, release, files, overrides)
+            upgrade({"legacyObjects": baseline, "protectedResources": True}, ns, release, initial=True)
+            working_revision = True
+        upgrade(values, ns, release, files, overrides, initial=not working_revision)
     finally:
         # Helm may have rolled back. Inspect actual objects, never desired UIDs.
         original_error = sys.exc_info()[0]
