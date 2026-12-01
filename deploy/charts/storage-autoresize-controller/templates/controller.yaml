@@ -1,0 +1,37 @@
+{{ printf "# Kubernetes JSON documents (YAML subset)\n" }}
+{{- if not .Values.legacyObjects -}}
+{{- $app := "storage-autoresize-controller" -}}
+{{- $c := include "resize.config" . | fromJson -}}
+{{- $labels := include "resize.labels" . | fromJson -}}
+{{- $runtime := omit $c "metricsSecret" "kubeletCAConfigMap" -}}
+{{- $config := $runtime | toPrettyJson -}}
+{{- $meta := include "resize.metadata" (dict "root" . "kind" "ConfigMap" "name" $app "namespace" .Release.Namespace) | fromJson -}}
+{{- $_ := set $meta.annotations "resize.sealos.io/metrics-secret" (default "" $c.metricsSecret) -}}
+{{- $_ := set $meta.annotations "resize.sealos.io/kubelet-ca-configmap" (default "" $c.kubeletCAConfigMap) -}}
+{{ dict "apiVersion" "v1" "kind" "ConfigMap" "metadata" $meta "data" (dict "config.json" $config) | toJson }}
+{{- $volumes := list (dict "name" "config" "configMap" (dict "name" $app)) -}}
+{{- $mounts := list (dict "name" "config" "mountPath" "/etc/storage-autoresize" "readOnly" true) -}}
+{{- if $c.kubeletCAConfigMap -}}
+{{- $volumes = append $volumes (dict "name" "kubelet-ca" "configMap" (dict "name" $c.kubeletCAConfigMap "items" (list (dict "key" "ca.crt" "path" "ca.crt")))) -}}
+{{- $mounts = append $mounts (dict "name" "kubelet-ca" "mountPath" "/etc/kubelet-ca" "readOnly" true) -}}
+{{- end -}}
+{{- if $c.metricsSecret -}}
+{{- $volumes = append $volumes (dict "name" "metrics-auth" "secret" (dict "secretName" $c.metricsSecret)) -}}
+{{- $mounts = append $mounts (dict "name" "metrics-auth" "mountPath" "/etc/metrics-auth" "readOnly" true) -}}
+{{- end -}}
+{{- $container := dict "name" "controller" "image" .Values.image "imagePullPolicy" .Values.imagePullPolicy "args" (list "--config=/etc/storage-autoresize/config.json") "volumeMounts" $mounts "resources" .Values.resources -}}
+{{- $_ := set $container "ports" (list (dict "name" "metrics" "containerPort" 8080) (dict "name" "health" "containerPort" 8081)) -}}
+{{- $_ := set $container "securityContext" (dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL"))) -}}
+{{- $_ := set $container "livenessProbe" (dict "httpGet" (dict "path" "/healthz" "port" "health") "initialDelaySeconds" 10) -}}
+{{- $_ := set $container "readinessProbe" (dict "httpGet" (dict "path" "/readyz" "port" "health") "initialDelaySeconds" 5) -}}
+{{- $pod := dict "serviceAccountName" $app "terminationGracePeriodSeconds" 30 "containers" (list $container) "volumes" $volumes -}}
+{{- $_ := set $pod "securityContext" (dict "runAsNonRoot" true "runAsUser" 65532 "runAsGroup" 65532 "seccompProfile" (dict "type" "RuntimeDefault")) -}}
+{{- $_ := set $pod "affinity" (dict "podAntiAffinity" (dict "preferredDuringSchedulingIgnoredDuringExecution" (list (dict "weight" 100 "podAffinityTerm" (dict "labelSelector" (dict "matchLabels" $labels) "topologyKey" "kubernetes.io/hostname"))))) -}}
+{{- $meta = include "resize.metadata" (dict "root" . "kind" "Deployment" "name" $app "namespace" .Release.Namespace) | fromJson -}}
+{{- $_ := set $meta.annotations "resize.sealos.io/namespaces" ($c.namespaces | toJson) -}}
+{{- $_ := set $meta.annotations "resize.sealos.io/lease" (printf "%s/%s" .Release.Namespace $c.leaderID) -}}
+{{ printf "\n---\n" }}
+{{ dict "apiVersion" "apps/v1" "kind" "Deployment" "metadata" $meta "spec" (dict "replicas" .Values.replicaCount "selector" (dict "matchLabels" $labels) "template" (dict "metadata" (dict "labels" $labels "annotations" (dict "checksum/config" (sha256sum $config))) "spec" $pod)) | toJson }}
+{{ printf "\n---\n" }}
+{{ dict "apiVersion" "v1" "kind" "Service" "metadata" (include "resize.metadata" (dict "root" . "kind" "Service" "name" $app "namespace" .Release.Namespace) | fromJson) "spec" (dict "selector" $labels "ports" (list (dict "name" "metrics" "port" 8080 "targetPort" "metrics"))) | toJson }}
+{{- end -}}

@@ -31,10 +31,6 @@ func run(path string) error {
 	if e != nil {
 		return e
 	}
-	h, e := c.HTTPClient()
-	if e != nil {
-		return e
-	}
 	scheme := runtime.NewScheme()
 	if e = core.AddToScheme(scheme); e != nil {
 		return e
@@ -49,7 +45,8 @@ func run(path string) error {
 			opts.Cache.DefaultNamespaces[ns] = cache.Config{}
 		}
 	}
-	m, e := ctrl.NewManager(ctrl.GetConfigOrDie(), opts)
+	kubeConfig := ctrl.GetConfigOrDie()
+	m, e := ctrl.NewManager(kubeConfig, opts)
 	if e != nil {
 		return e
 	}
@@ -57,7 +54,21 @@ func run(path string) error {
 	if c.MaxVolumeSize != "" {
 		maxBytes, _ = policy.Bytes(c.MaxVolumeSize)
 	}
-	r := &controller.Reconciler{Client: m.GetClient(), Reader: m.GetAPIReader(), Events: m.GetEventRecorderFor("storage-autoresize-controller"), Namespaces: c.Namespaces, MaxBytes: maxBytes, Interval: config.Duration(c.Interval), IdentityWindow: config.Duration(c.IdentityWindow), Volumes: &metrics.Provider{Client: &metrics.Client{URL: c.MetricsURL, Selector: c.MetricsSelector, HTTP: h, MaxAge: config.Duration(c.MaxMetricAge), MaxSkew: config.Duration(c.MaxSampleSkew)}, TTL: config.Duration(c.Interval)}}
+	var volumes controller.VolumeReader
+	if c.Source() == "kubelet" {
+		native, e := metrics.NewKubeletClient(kubeConfig, c.KubeletCAFile, config.Duration(c.HTTPTimeout))
+		if e != nil {
+			return e
+		}
+		volumes = &metrics.NativeProvider{Reader: m.GetAPIReader(), Client: native, TTL: config.Duration(c.Interval), MaxAge: config.Duration(c.MaxMetricAge), MaxSkew: config.Duration(c.MaxSampleSkew)}
+	} else {
+		h, e := c.HTTPClient()
+		if e != nil {
+			return e
+		}
+		volumes = &metrics.Provider{Client: &metrics.Client{URL: c.MetricsURL, Selector: c.MetricsSelector, HTTP: h, MaxAge: config.Duration(c.MaxMetricAge), MaxSkew: config.Duration(c.MaxSampleSkew)}, TTL: config.Duration(c.Interval)}
+	}
+	r := &controller.Reconciler{Client: m.GetClient(), Reader: m.GetAPIReader(), Events: m.GetEventRecorderFor("storage-autoresize-controller"), Namespaces: c.Namespaces, MaxBytes: maxBytes, Interval: config.Duration(c.Interval), IdentityWindow: config.Duration(c.IdentityWindow), Volumes: volumes}
 	if e = r.SetupWithManager(m); e != nil {
 		return e
 	}

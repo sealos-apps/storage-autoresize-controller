@@ -19,6 +19,8 @@ import (
 )
 
 type Config struct {
+	MetricsSource    string   `json:"metricsSource,omitempty"`
+	KubeletCAFile    string   `json:"kubeletCAFile,omitempty"`
 	SingleCluster    bool     `json:"singleCluster"`
 	MetricsURL       string   `json:"metricsURL"`
 	MetricsSelector  string   `json:"metricsSelector"`
@@ -59,28 +61,53 @@ func Load(path string) (Config, error) {
 	}
 	return c, c.Validate()
 }
+
+// Source preserves URL-based existing installations; fresh installs use native statistics.
+func (c Config) Source() string {
+	if c.MetricsSource != "" {
+		return c.MetricsSource
+	}
+	if c.MetricsURL != "" {
+		return "prometheus"
+	}
+	return "kubelet"
+}
 func (c Config) Validate() error {
-	u, e := url.Parse(c.MetricsURL)
-	if e != nil || u.Host == "" || u.Scheme != "http" && u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("metricsURL must be an HTTP(S) endpoint without credentials, query or fragment")
-	}
-	if !matcher.MatchString(c.MetricsSelector) {
-		return fmt.Errorf("metricsSelector requires nonempty equality label matchers")
-	}
-	if c.MetricsTokenFile != "" && u.Scheme != "https" {
-		return fmt.Errorf("bearer authentication requires HTTPS")
-	}
-	seen := map[string]bool{}
-	for _, part := range strings.Split(c.MetricsSelector, ",") {
-		key := strings.SplitN(part, "=", 2)[0]
-		if !model.LabelName(key).IsValid() || key == "__name__" || key == "namespace" || key == "persistentvolumeclaim" || seen[key] {
-			return fmt.Errorf("invalid or repeated source selector label")
+	switch c.Source() {
+	case "kubelet":
+		if c.MetricsURL != "" || c.MetricsSelector != "" || c.MetricsCAFile != "" || c.MetricsTokenFile != "" || c.SingleCluster {
+			return fmt.Errorf("kubelet source cannot use Prometheus configuration")
 		}
-		seen[key] = true
+	case "prometheus":
+		if c.KubeletCAFile != "" {
+			return fmt.Errorf("prometheus source cannot use kubeletCAFile")
+		}
+
+		u, e := url.Parse(c.MetricsURL)
+		if e != nil || u.Host == "" || u.Scheme != "http" && u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("metricsURL must be an HTTP(S) endpoint without credentials, query or fragment")
+		}
+		if !matcher.MatchString(c.MetricsSelector) {
+			return fmt.Errorf("metricsSelector requires nonempty equality label matchers")
+		}
+		if c.MetricsTokenFile != "" && u.Scheme != "https" {
+			return fmt.Errorf("bearer authentication requires HTTPS")
+		}
+		seen := map[string]bool{}
+		for _, part := range strings.Split(c.MetricsSelector, ",") {
+			key := strings.SplitN(part, "=", 2)[0]
+			if !model.LabelName(key).IsValid() || key == "__name__" || key == "namespace" || key == "persistentvolumeclaim" || seen[key] {
+				return fmt.Errorf("invalid or repeated source selector label")
+			}
+			seen[key] = true
+		}
+		if !c.SingleCluster && !seen["cluster"] && !seen["cluster_id"] && !seen["kubernetes_cluster"] {
+			return fmt.Errorf("declare singleCluster or provide a cluster identity equality matcher")
+		}
+	default:
+		return fmt.Errorf("metricsSource must be kubelet or prometheus")
 	}
-	if !c.SingleCluster && !seen["cluster"] && !seen["cluster_id"] && !seen["kubernetes_cluster"] {
-		return fmt.Errorf("declare singleCluster or provide a cluster identity equality matcher")
-	}
+
 	for _, s := range []string{c.Interval, c.MaxMetricAge, c.MaxSampleSkew, c.HTTPTimeout, c.IdentityWindow} {
 		d, e := time.ParseDuration(s)
 		if e != nil || d <= 0 {

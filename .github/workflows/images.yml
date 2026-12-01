@@ -96,7 +96,7 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          required=(.go-version Makefile Dockerfile deploy/Kubefile deploy/entrypoint.sh)
+          required=(.go-version Makefile Dockerfile deploy/Kubefile deploy/entrypoint.sh deploy/render.py deploy/charts/storage-autoresize-controller/Chart.yaml deploy/charts/storage-autoresize-controller/values.yaml)
           missing=0
           for file in "${required[@]}"; do
             if [[ ! -s "$file" ]]; then
@@ -120,6 +120,8 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
+      - name: Install Helm
+        run: curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
       - name: Verify source and deployment resources
         run: |
           set -euo pipefail
@@ -216,6 +218,8 @@ jobs:
             runner: namespace-profile-sealos-apps-arm64
     steps:
       - uses: actions/checkout@v5
+      - name: Install Helm
+        run: curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
       - name: Install Sealos
         run: sudo bash .github/scripts/install.sh
       - uses: docker/login-action@v3

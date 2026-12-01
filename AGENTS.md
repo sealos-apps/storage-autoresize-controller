@@ -8,6 +8,11 @@
 - Final delivery must be a Sealos cluster image containing the exact runtime
   image cache and installation entrypoint. Containers, charts or YAML alone do
   not satisfy delivery. Exercise actual cluster-image install/update/uninstall.
+- Embed the native Helm chart and install through Helm 3/4. Do not restore a
+  parallel kubectl-apply resource builder. Keep the Lease outside Helm, migrate
+  legacy resources through a working snapshot baseline, and retain protected
+  manifests plus UID-precondition cleanup for Sealos uninstall. Normal values
+  must never enable internal legacyObjects. Run one installer at a time.
 - Test against the designated hosts `192.168.129.31` and `192.168.129.30`. Keep
   credentials and kubeconfigs in ignored local files; never print or commit them.
 - Define acceptance checks, run local and real-cluster regression tests, and
@@ -31,12 +36,17 @@
 - Preserve native legacy/current resize recovery fields; incomplete or failed
   resizing blocks additional requests. Completion requires native and post-request
   filesystem evidence followed by a successfully persisted cooldown timestamp.
-- Pair metrics by full source labels, require valid original scrape timestamps,
+- Native mode uses verified kubelet HTTPS with nodes/stats GET, never nodes/proxy.
+  Join current Pod/PV/PVC UIDs; require Pod creation strictly after PVC creation.
+  Require Pod start strictly after PV creation; compare complete mount sets
+  again at collection completion. Retain native measurement times and require
+  every active mount source. Never discard known pending growth on source changes.
+- In Prometheus mode, pair metrics by full source labels, require valid original scrape timestamps,
   and fail closed on missing/stale/conflicting/malformed observations.
 - A scrape timestamp does not identify the CSI measurement. Historical series
   predating PVC creation block auto-resize. Never automatically manufacture the
   administrator's `metrics-identity=<PVC UID>` acknowledgement.
-- Require explicit single-cluster metrics scope or cluster label matching. Verify
+- Prometheus mode requires explicit single-cluster metrics scope or cluster label matching. Verify
   TLS; bearer credentials require HTTPS and come from mounted Secret files.
 - Namespace configuration must scope both cache and RBAC. Overlapping independent
   leases are forbidden. Installation owns labelled resources and records their

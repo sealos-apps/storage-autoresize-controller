@@ -1,0 +1,6 @@
+{{ printf "# Kubernetes JSON documents (YAML subset)\n" }}
+{{- /* Internal baseline: preserve exact live specs for a rollback-safe migration. */ -}}
+{{- range .Values.legacyObjects }}
+{{ printf "\n---\n" }}
+{{ . | toJson }}
+{{- end }}

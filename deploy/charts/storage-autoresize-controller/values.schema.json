@@ -1,0 +1,106 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "image": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^\\S+$"
+    },
+    "imagePullPolicy": {
+      "enum": [
+        "Always",
+        "IfNotPresent",
+        "Never"
+      ]
+    },
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "resources": {
+      "type": "object"
+    },
+    "protectedResources": {
+      "type": "boolean"
+    },
+    "legacyObjects": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "controller": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "metricsURL": {
+          "type": "string"
+        },
+        "metricsSelector": {
+          "type": "string"
+        },
+        "metricsSecret": {
+          "type": "string"
+        },
+        "metricsCAFile": {
+          "type": "string"
+        },
+        "metricsTokenFile": {
+          "type": "string"
+        },
+        "kubeletCAFile": {
+          "type": "string"
+        },
+        "kubeletCAConfigMap": {
+          "type": "string"
+        },
+        "interval": {
+          "type": "string"
+        },
+        "maxMetricAge": {
+          "type": "string"
+        },
+        "maxSampleSkew": {
+          "type": "string"
+        },
+        "httpTimeout": {
+          "type": "string"
+        },
+        "identityWindow": {
+          "type": "string"
+        },
+        "maxVolumeSize": {
+          "type": "string"
+        },
+        "leaderNamespace": {
+          "type": "string"
+        },
+        "leaderID": {
+          "type": "string"
+        },
+        "metricsSource": {
+          "type": "string",
+          "enum": [
+            "",
+            "kubelet",
+            "prometheus"
+          ]
+        },
+        "singleCluster": {
+          "type": "boolean"
+        },
+        "namespaces": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+          }
+        }
+      }
+    }
+  }
+}

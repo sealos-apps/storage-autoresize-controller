@@ -14,6 +14,7 @@ test-race:
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags='-s -w' -o bin/storage-autoresize-controller ./cmd/storage-autoresize-controller
 deploy-verify:
+	helm lint deploy/charts/storage-autoresize-controller
 	bash -n deploy/entrypoint.sh
 	python3 deploy/render.py prepare --config deploy/config.example.json --image $(IMAGE)
 	python3 -m py_compile deploy/render.py

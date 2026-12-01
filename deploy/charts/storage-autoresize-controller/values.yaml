@@ -1,0 +1,33 @@
+image: ghcr.io/sealos-apps/storage-autoresize-controller/storage-autoresize-controller:latest
+imagePullPolicy: IfNotPresent
+replicaCount: 2
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+# Sealos forces protection and performs UID-precondition cleanup on uninstall.
+protectedResources: false
+# Internal migration baseline. Never set for normal installations.
+legacyObjects: []
+controller:
+  metricsSource: ""
+  metricsURL: ""
+  metricsSelector: ""
+  singleCluster: false
+  metricsSecret: ""
+  metricsCAFile: ""
+  metricsTokenFile: ""
+  kubeletCAFile: ""
+  kubeletCAConfigMap: ""
+  interval: 1m
+  maxMetricAge: 2m
+  maxSampleSkew: 30s
+  httpTimeout: 5s
+  identityWindow: 5m
+  maxVolumeSize: ""
+  namespaces: []
+  leaderNamespace: ""
+  leaderID: storage-autoresize-controller

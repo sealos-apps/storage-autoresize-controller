@@ -7,8 +7,9 @@ with optional Sealos Storage Manager integration and no custom resource definiti
 `resize.sealos.io/*` annotations 声明策略，根据文件系统剩余空间和 inode 指标，
 自动申请增加 PVC 容量。
 
-> 项目状态：独立 Controller 已通过指定 amd64 集群验收；CI 已发布 amd64/arm64 Sealos 集群镜像，
-> 并完成 CI amd64 产物部署。产物、摘要与支持边界见 [CI 验收记录](docs/delivery/2026-11-30-ci-multiarch.md)。
+> 项目状态：原生 kubelet 与 Prometheus 模式已通过指定 amd64 集群验收，默认无需监控服务。
+> 双架构 Sealos 集群镜像、真实测试证据及支持边界见 [原生模式验收记录](docs/delivery/2026-12-01-native-acceptance.md)。
+> ARM64 已完成构建和静态产物验证，尚无实机验收。
 > Storage Manager UI 和联合安装尚未实现。
 
 ## 项目目标
@@ -27,7 +28,7 @@ with optional Sealos Storage Manager integration and no custom resource definiti
 ## 工作方式
 
 ```text
-PVC / StorageClass annotations + Prometheus-compatible metrics
+PVC / StorageClass annotations + kubelet Summary / Prometheus metrics
                               |
                               v
                 storage-autoresize-controller
@@ -107,7 +108,8 @@ metadata:
 ## 运行条件与保护边界
 
 - 首期面向已绑定的 Filesystem PVC；StorageClass 必须允许扩容，CSI 驱动必须支持扩容。
-- 使用 Prometheus / VictoriaMetrics 等兼容指标服务，实际采集能力需要在目标集群验证。
+- 默认直接读取 kubelet 原生卷统计，无需 Prometheus、VictoriaMetrics 或 metrics-server。
+  CSI 必须提供文件系统统计；也可显式选择兼容 Prometheus 的数据源。
 - 指标缺失、过期、来源不明确或存在无法解释的容量差异时，暂停自动扩容并提供原因。
 - 指标源聚合多个集群时，需要限定集群范围；同一 PVC 的多份采样需要明确聚合规则。
 - 扩容中不得持续叠加新的容量请求；需要处理冷却时间、并发修改、人工扩容和重启恢复。
@@ -210,24 +212,75 @@ of kubelet metric identity and filesystem capacity tolerance.
 
 ### Sealos cluster image installation
 
-Install the **cluster image** built by the workflow, providing the address of a
-single-cluster Prometheus-compatible endpoint:
+Install the **cluster image** built by the workflow. Fresh installations default
+to native kubelet statistics and require no monitoring service:
 
 ```sh
-sealos run <storage-autoresize-controller-cluster:tag> \
-  --env METRICS_URL=http://prometheus.monitoring.svc:9090 \
-  --env METRICS_SINGLE_CLUSTER=true
+sealos run <storage-autoresize-controller-cluster:tag> --env METRICS_SOURCE=kubelet
 ```
 
-The image contains the runtime image cache and standalone installation scripts.
-The host needs `kubectl`, `bash`, and Python 3; it does not need Sealos Cloud
-scripts. Default installation namespace is `storage-autoresize-system`, with two
+The controller connects to each consumer node's InternalIP and advertised kubelet
+port, verifies its serving certificate against the Kubernetes CA, and authenticates
+with its ServiceAccount. A certificate must identify the NodeName or selected IP.
+If kubelet serving certificates use different roots, create a user-managed CA
+ConfigMap in the installation namespace (key `ca.crt`):
+
+```sh
+kubectl create namespace storage-autoresize-system --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n storage-autoresize-system create configmap kubelet-serving-ca --from-file=ca.crt=/path/to/trusted-kubelet-ca-bundle.crt
+sealos run <storage-autoresize-controller-cluster:tag> --env METRICS_SOURCE=kubelet --env KUBELET_CA_CONFIGMAP=kubelet-serving-ca
+```
+
+Never disable TLS verification. Kubelet token authentication and Webhook
+authorization must be enabled, and controller Pods must reach kubelet HTTPS.
+A valid cluster or explicit kubelet CA bundle is mandatory; missing roots cause
+startup to fail, rather than using system Web PKI trust. The CA ConfigMap remains
+user-owned and survives uninstall. CA changes require a
+controller rollout; ServiceAccount token rotation is handled by client-go.
+
+Native mode requires current Running Pods using direct PVC volumes. It checks
+Pod UID, volume name, PVC reference, bound PV ClaimRef UID and original measurement
+time. Unmounted volumes, unsupported CSI statistics, missing sources or stale
+measurements wait without expansion. **A consumer Pod must be created strictly
+after its PVC; equal second-resolution timestamps cannot prove mount identity.**
+The Pod must also start strictly after the bound PV was created, protecting
+against forced PV replacement while preserving delayed provisioning. Equal
+second-resolution startup/PV times are likewise treated as ambiguous.
+If either boundary is hit, recreate the consumer Pod after the PVC/PV exists; the
+controller never restarts user Pods. Generic ephemeral volumes and Block mode are
+not native auto-resize targets. CSI-internal statistics cache age cannot be
+independently established beyond the kubelet's reported measurement time.
+
+Existing URL-based installations retain Prometheus mode. Select it explicitly:
+
+```sh
+sealos run <storage-autoresize-controller-cluster:tag> --env METRICS_SOURCE=prometheus --env METRICS_URL=http://prometheus.monitoring.svc:9090 --env METRICS_SINGLE_CLUSTER=true
+```
+
+There is no silent fallback between providers. An explicit source switch clears
+settings from the previous provider and establishes a fresh source baseline.
+
+The image contains the exact runtime image cache, a native Helm chart and the
+standalone installation entrypoint. `sealos run` invokes `helm upgrade --install`
+using the embedded chart; a retained uninstalled release uses explicit
+`helm install --replace` to avoid older Helm history-ordering bugs. No online
+chart repository or chart dependency is needed.
+The host needs Helm 3 or 4, `kubectl`, `bash`, and Python 3. It does not need Sealos
+Cloud scripts. Default installation namespace is `storage-autoresize-system`, with two
 replicas sharing one Lease. No StorageClass/PVC is enabled by installation.
 
-Use `--env WATCH_NAMESPACES=tenant-a,tenant-b` for restricted operation: both cache
-and PVC/Quota/Event permissions are scoped to those namespaces. StorageClasses
-remain cluster-read-only. Scope changes require uninstall/reinstall to remove old
-RBAC. Incompatible overlapping installations are rejected by preflight.
+Use `--env '"WATCH_NAMESPACES=tenant-a,tenant-b"'` for restricted operation: both cache
+and PVC/Quota/Event permissions are scoped to those namespaces. Sealos parses
+`--env` as CSV: quote the entire assignment for comma-containing namespace lists.
+Set `metricsSelector` in the JSON config so its embedded label quotes survive
+Sealos shell expansion. JSON configuration is recommended for complex values. StorageClasses
+remain cluster-read-only. Native mode also grants Node/PV GET and nodes/stats GET,
+plus Pod get/list only in watched namespaces. It grants no nodes/proxy, exec or
+Secret-read access. Node statistics and bound PV metadata are cluster-scoped read
+surfaces even when PVC mutation is restricted. Scope changes require uninstall/reinstall to remove old
+RBAC. Incompatible overlapping installations are rejected by preflight. Run only
+one administrative installation/update/uninstall at a time across releases;
+preflight does not serialize simultaneous installers in different namespaces.
 
 For non-default settings, place a JSON config on the installation host based on
 [deploy/config.example.json](deploy/config.example.json), then use
@@ -236,7 +289,7 @@ preserved across upgrades; explicit environment values override it. A changed
 configuration rolls out the Pods automatically. `INSTALL_NAMESPACE` must match
 `leaderNamespace` when using a custom namespace.
 
-Declare `singleCluster: true` only for a dedicated endpoint; shared endpoints require a cluster equality matcher. Historical series in the 24 hours preceding PVC creation block resizing even after cooldown. After verifying volume identity and measurements, an administrator may set `resize.sealos.io/metrics-identity=<current PVC UID>`; never copy that acknowledgement to another PVC.
+In Prometheus mode, declare `singleCluster: true` only for a dedicated endpoint; shared endpoints require a cluster equality matcher. Historical series in the 24 hours preceding PVC creation block resizing even after cooldown. After verifying volume identity and measurements, an administrator may set `resize.sealos.io/metrics-identity=<current PVC UID>`; never copy that acknowledgement to another PVC.
 
 HTTPS validates certificates. Bearer authentication requires HTTPS. For private CAs or bearer auth, create a Secret in
 the installation namespace, set `METRICS_SECRET=<name>`, and set `metricsCAFile`
@@ -244,11 +297,66 @@ and/or `metricsTokenFile` in the config to `/etc/metrics-auth/<secret-key>`.
 Credentials are mounted and never fetched using Secret-read RBAC. HTTP redirects
 are rejected; bearer credentials are re-read to allow rotation.
 
-Upgrade by running the next cluster image with the same installation namespace.
+Helm release defaults to `storage-autoresize-controller`. Set `RELEASE_NAME` for a
+custom name and `INSTALL_NAMESPACE` (or `RELEASE_NAMESPACE`) for its namespace;
+when both namespace variables are present they must agree. Resource names remain
+stable, so a namespace supports one controller release. Do not rename an existing
+release in place. Inspect it with:
+
+```sh
+helm status storage-autoresize-controller -n storage-autoresize-system
+helm history storage-autoresize-controller -n storage-autoresize-system
+```
+
+For Helm values, use `HELM_VALUES_FILE=/absolute/path/values.yaml`. An optional
+`APP_VALUES_DIR` defaults to
+`/root/.sealos/cloud/values/apps/storage-autoresize-controller`; if present, its
+`*-values.yaml` files are loaded in sorted order. No directory is required.
+Precedence, from lowest to highest: chart defaults, retained Helm presentation
+values and current ConfigMap controller settings, sorted app files, explicit
+`HELM_VALUES_FILE`, `CONTROLLER_CONFIG` JSON, explicit environment overrides.
+The packaged runtime image and protected lifecycle flags always win. Do not put
+credentials into values or JSON: refer to user-managed mounted Secrets instead.
+For example:
+
+```yaml
+replicaCount: 2
+controller:
+  metricsSource: kubelet
+  namespaces: [tenant-a, tenant-b]
+  kubeletCAConfigMap: kubelet-serving-ca
+  interval: 30s
+```
+
+Sealos can retain prior `--env`/`--cmd` values. Pass `ACTION=install` and the intended
+`INSTALL_NAMESPACE` explicitly when returning from uninstall or a different test
+installation.
+
+Upgrade by running the next cluster image with the same release/namespace. The
+first upgrade from the old YAML installer validates recorded ownership and UIDs,
+then records an exact working Helm baseline before applying the new chart. The
+Deployment selector and runtime Lease UID/spec are preserved. Existing Helm
+upgrades wait for readiness and roll back on failure (`HELM_TIMEOUT`, default
+`180s`). A first install has no working revision to restore: a failure retains its
+failed Helm revision and protected resources so a corrected retry or guarded
+uninstall can recover. A retry from `failed` also keeps failed history rather than
+rolling back to a superseded revision from a retired installation scope.
+Only a verified completed uninstall retires old resource
+UIDs and permits a different watch scope on reinstall. Runtime credential/CA validity remains subject to the health checks and
+real workflow acceptance. Internal `legacyObjects` is reserved for migration and
+is forced empty during ordinary Sealos installs.
+
 Uninstall using the installed image's `ACTION=uninstall` entrypoint (or
 `sealos run <cluster-image> --env ACTION=uninstall`). This removes the controller,
 its permissions and Lease; PVCs, StorageClasses, ResourceQuotas, namespace and
 configuration map remain. User policy and already submitted requests remain.
+The entrypoint validates all recorded UIDs before changing Helm state, retains
+Helm history, then deletes controller resources with UID preconditions. Interrupted
+cleanup can be retried. The Lease is removed only after the Deployment terminates.
+Sealos-managed chart resources use `helm.sh/resource-policy: keep`; raw
+`helm uninstall` intentionally leaves them in place. Use `ACTION=uninstall` for
+complete guarded cleanup. Direct chart deployments with `protectedResources:
+false` use ordinary Helm cleanup and are not the Sealos delivery acceptance path.
 
 ### Local verification and packaging
 

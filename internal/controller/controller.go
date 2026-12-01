@@ -171,7 +171,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 		return report("WaitingForMetrics", "new PVC identity observation window", nil, 0)
 	}
 	state, valid := load(p)
-	if !valid || state.Source != volume.SourceID {
+	if !valid {
 		state = State{Version: 1, UID: string(p.UID), Target: request, Before: volume.Capacity, Source: volume.SourceID, CompletedAt: now}
 		return report("Cooldown", "baseline established; waiting for cooldown", &state, 0)
 	}
@@ -183,7 +183,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 			return report("Resizing", "native capacity is ready; waiting for post-request filesystem growth", nil, 0)
 		}
 		state.CompletedAt = now
+		state.Source = volume.SourceID
 		return report("Cooldown", "filesystem expansion confirmed; waiting for cooldown", &state, 0)
+	}
+	// A source change never discards a known unfinished operation. Only after
+	// confirming its growth (above) may a source establish a new baseline.
+	if state.Source != volume.SourceID {
+		state = State{Version: 1, UID: string(p.UID), Target: request, Before: volume.Capacity, Source: volume.SourceID, CompletedAt: now}
+		return report("Cooldown", "source baseline changed; waiting for cooldown", &state, 0)
 	}
 	if now.Sub(state.CompletedAt) < pol.Cooldown {
 		return report("Cooldown", "waiting for cooldown", nil, 0)
