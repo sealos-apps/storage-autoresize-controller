@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render native resources and install them through a Sealos cluster-image entrypoint."""
+"""Inspect the packaged Helm chart and guard its Sealos installation lifecycle."""
 import argparse
 import hashlib
 import json
@@ -52,86 +52,40 @@ def recorded_settings(existing):
         c.pop("kubeletCAFile")
     return c
 
-def render(settings, image):
-    c = dict(DEFAULTS, **settings)
-    mode = source(c)
-    if mode not in ("kubelet", "prometheus"):
-        raise ValueError("metricsSource must be kubelet or prometheus")
-    if mode == "prometheus" and not c["metricsSelector"]:
-        c["metricsSelector"] = 'job="kubelet",metrics_path="/metrics"'
-    if mode == "kubelet" and (c.get("metricsURL") or c.get("metricsSelector") or c.get("singleCluster") or c.get("metricsSecret") or c.get("metricsCAFile") or c.get("metricsTokenFile")):
-        raise ValueError("kubelet source cannot use Prometheus configuration")
-    if mode == "prometheus" and (c.get("kubeletCAFile") or c.get("kubeletCAConfigMap")):
-        raise ValueError("prometheus source cannot use kubelet configuration")
-    ns = c["leaderNamespace"]
-    if not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", ns):
-        raise ValueError("invalid installation namespace")
-    for name in c["namespaces"]:
-        if not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", name):
-            raise ValueError("invalid watch namespace")
-    if not image or any(x.isspace() for x in image):
-        raise ValueError("invalid runtime image")
-    owner = hashlib.sha256(ns.encode()).hexdigest()[:12]
-    name = APP + "-" + owner
-    out = []
-    def add(kind, objname, body=None, namespace=None, api="v1"):
-        obj = {"apiVersion": api, "kind": kind, "metadata": metadata(objname, namespace, owner)}
-        if body:
-            obj.update(body)
-        out.append(obj)
-        return obj
-    add("Namespace", ns)
-    add("ServiceAccount", APP, namespace=ns)
-    pvc = {"apiGroups": [""], "resources": ["persistentvolumeclaims"], "verbs": ["get", "list", "watch", "patch"]}
-    quota = {"apiGroups": [""], "resources": ["resourcequotas"], "verbs": ["get", "list", "watch"]}
-    events = {"apiGroups": [""], "resources": ["events"], "verbs": ["create", "patch"]}
-    sc = {"apiGroups": ["storage.k8s.io"], "resources": ["storageclasses"], "verbs": ["get", "list", "watch"]}
-    pods = {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list"]}
-    namespace_rules = [pvc, quota, events] + ([pods] if mode == "kubelet" else [])
-    rules = [sc] + ([] if c["namespaces"] else namespace_rules)
-    if mode == "kubelet":
-        rules += [{"apiGroups": [""], "resources": ["nodes", "persistentvolumes"], "verbs": ["get"]},
-                  {"apiGroups": [""], "resources": ["nodes/stats"], "verbs": ["get"]}]
-    add("ClusterRole", name, {"rules": rules}, api="rbac.authorization.k8s.io/v1")
-    subject = [{"kind": "ServiceAccount", "name": APP, "namespace": ns}]
-    def binding(kind, role, namespace=None):
-        add(kind, name, {"roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": role, "name": name}, "subjects": subject}, namespace, "rbac.authorization.k8s.io/v1")
-    binding("ClusterRoleBinding", "ClusterRole")
-    for watch in c["namespaces"]:
-        add("Role", name, {"rules": namespace_rules}, watch, "rbac.authorization.k8s.io/v1")
-        binding("RoleBinding", "Role", watch)
-    add("Role", APP+"-leader", {"rules": [{"apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "verbs": ["get", "list", "watch", "create", "update", "patch"]}, events]}, ns, "rbac.authorization.k8s.io/v1")
-    add("RoleBinding", APP+"-leader", {"roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": APP+"-leader"}, "subjects": subject}, ns, "rbac.authorization.k8s.io/v1")
-    add("Lease", c["leaderID"], api="coordination.k8s.io/v1", namespace=ns)
-    if c.get("kubeletCAConfigMap"):
-        c["kubeletCAFile"] = "/etc/kubelet-ca/ca.crt"
-    runtime = {k: v for k, v in c.items() if k not in ("metricsSecret", "kubeletCAConfigMap")}
-    config_data = json.dumps(runtime, sort_keys=True, indent=2)
-    cm = add("ConfigMap", APP, {"data": {"config.json": config_data}}, ns)
-    cm["metadata"]["annotations"] = {"resize.sealos.io/metrics-secret": c.get("metricsSecret", ""), "resize.sealos.io/kubelet-ca-configmap": c.get("kubeletCAConfigMap", "")}
-    volumes = [{"name": "config", "configMap": {"name": APP}}]
-    mounts = [{"name": "config", "mountPath": "/etc/storage-autoresize", "readOnly": True}]
-    if c.get("kubeletCAConfigMap"):
-        volumes.append({"name": "kubelet-ca", "configMap": {"name": c["kubeletCAConfigMap"], "items": [{"key": "ca.crt", "path": "ca.crt"}]}})
-        mounts.append({"name": "kubelet-ca", "mountPath": "/etc/kubelet-ca", "readOnly": True})
-    if c.get("metricsSecret"):
-        volumes.append({"name": "metrics-auth", "secret": {"secretName": c["metricsSecret"]}})
-        mounts.append({"name": "metrics-auth", "mountPath": "/etc/metrics-auth", "readOnly": True})
-    container = {"name": "controller", "image": image, "imagePullPolicy": "IfNotPresent",
-                 "args": ["--config=/etc/storage-autoresize/config.json"], "volumeMounts": mounts,
-                 "ports": [{"name": "metrics", "containerPort": 8080}, {"name": "health", "containerPort": 8081}],
-                 "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}},
-                 "resources": {"requests": {"cpu": "50m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}},
-                 "livenessProbe": {"httpGet": {"path": "/healthz", "port": "health"}, "initialDelaySeconds": 10},
-                 "readinessProbe": {"httpGet": {"path": "/readyz", "port": "health"}, "initialDelaySeconds": 5}}
-    labels = {"app.kubernetes.io/name": APP, "resize.sealos.io/installation": owner}
-    dep = add("Deployment", APP, {"spec": {"replicas": 2, "selector": {"matchLabels": labels}, "template": {
-        "metadata": {"labels": labels, "annotations": {"checksum/config": hashlib.sha256(config_data.encode()).hexdigest()}},
-        "spec": {"serviceAccountName": APP, "terminationGracePeriodSeconds": 30, "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532, "seccompProfile": {"type": "RuntimeDefault"}}, "containers": [container], "volumes": volumes,
-                 "affinity": {"podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 100, "podAffinityTerm": {"labelSelector": {"matchLabels": labels}, "topologyKey": "kubernetes.io/hostname"}}]}}}}}}, ns, "apps/v1")
-    dep["metadata"]["annotations"] = {"resize.sealos.io/namespaces": json.dumps(c["namespaces"]), "resize.sealos.io/lease": ns+"/"+c["leaderID"]}
-    add("Service", APP, {"spec": {"selector": labels, "ports": [{"name": "metrics", "port": 8080, "targetPort": "metrics"}]}}, ns)
-    return out
+def parse_manifest(raw):
+    # Our chart emits one JSON object per document; JSON is a YAML subset.
+    # Refuse unknown output rather than silently omit a resource from preflight.
+    objects = []
+    for line in raw.splitlines():
+        if not line.strip() or line.startswith(("#", "---")):
+            continue
+        obj = json.loads(line)
+        if not isinstance(obj, dict) or "kind" not in obj:
+            raise ValueError("invalid chart resource")
+        objects.append(obj)
+    return objects
+
+
+def helm(*args):
+    result = subprocess.run(["helm", *args], text=True, capture_output=True)
+    if result.returncode:
+        raise RuntimeError("helm operation failed: " + " ".join(args[:2]) + ": " + result.stderr[:600])
+    return result.stdout
+
+
+def template(values, namespace, release=APP, files=()):
+    import tempfile
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "values.json"
+        path.write_text(json.dumps(values))
+        args = ["template", release, str(Path(__file__).resolve().parent / "charts" / APP), "--namespace", namespace, "-f", str(path)]
+        for name in files:
+            args.extend(["-f", str(name)])
+        return parse_manifest(helm(*args))
+
+
+def render(settings, image, release=APP):
+    return template({"controller": settings, "image": image, "protectedResources": True}, settings.get("leaderNamespace") or DEFAULTS["leaderNamespace"], release)
 
 def check_owned(obj, owner):
     labels = obj["metadata"].get("labels", {})

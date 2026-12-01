@@ -1,0 +1,40 @@
+{{- if not .Values.legacyObjects -}}
+{{- $c := include "resize.config" . | fromJson -}}
+{{- $app := "storage-autoresize-controller" -}}
+{{- $name := printf "%s-%s" $app (sha256sum .Release.Namespace | trunc 12) -}}
+{{- $meta := dict "root" . "kind" "ServiceAccount" "name" $app "namespace" .Release.Namespace -}}
+{{ dict "apiVersion" "v1" "kind" "ServiceAccount" "metadata" (include "resize.metadata" $meta | fromJson) | toJson }}
+{{- $pvc := dict "apiGroups" (list "") "resources" (list "persistentvolumeclaims") "verbs" (list "get" "list" "watch" "patch") -}}
+{{- $quota := dict "apiGroups" (list "") "resources" (list "resourcequotas") "verbs" (list "get" "list" "watch") -}}
+{{- $events := dict "apiGroups" (list "") "resources" (list "events") "verbs" (list "create" "patch") -}}
+{{- $rules := list $pvc $quota $events -}}
+{{- if eq $c.metricsSource "kubelet" -}}{{- $rules = append $rules (dict "apiGroups" (list "") "resources" (list "pods") "verbs" (list "get" "list")) -}}{{- end -}}
+{{- $cluster := list (dict "apiGroups" (list "storage.k8s.io") "resources" (list "storageclasses") "verbs" (list "get" "list" "watch")) -}}
+{{- if not $c.namespaces -}}{{- $cluster = concat $cluster $rules -}}{{- end -}}
+{{- if eq $c.metricsSource "kubelet" -}}
+{{- $cluster = append $cluster (dict "apiGroups" (list "") "resources" (list "nodes" "persistentvolumes") "verbs" (list "get")) -}}
+{{- $cluster = append $cluster (dict "apiGroups" (list "") "resources" (list "nodes/stats") "verbs" (list "get")) -}}
+{{- end -}}
+{{- $subjects := list (dict "kind" "ServiceAccount" "name" $app "namespace" .Release.Namespace) -}}
+{{- range $o := list (dict "kind" "ClusterRole" "rules" $cluster) (dict "kind" "ClusterRoleBinding" "roleRef" (dict "apiGroup" "rbac.authorization.k8s.io" "kind" "ClusterRole" "name" $name) "subjects" $subjects) }}
+{{ printf "\n---\n" }}
+{{- $_ := set $o "apiVersion" "rbac.authorization.k8s.io/v1" -}}
+{{- $_ := set $o "metadata" (include "resize.metadata" (dict "root" $ "kind" $o.kind "name" $name) | fromJson) }}
+{{ $o | toJson }}
+{{- end -}}
+{{- range $ns := $c.namespaces -}}
+{{- range $o := list (dict "kind" "Role" "rules" $rules) (dict "kind" "RoleBinding" "roleRef" (dict "apiGroup" "rbac.authorization.k8s.io" "kind" "Role" "name" $name) "subjects" $subjects) }}
+{{ printf "\n---\n" }}
+{{- $_ := set $o "apiVersion" "rbac.authorization.k8s.io/v1" -}}
+{{- $_ := set $o "metadata" (include "resize.metadata" (dict "root" $ "kind" $o.kind "name" $name "namespace" $ns) | fromJson) }}
+{{ $o | toJson }}
+{{- end -}}
+{{- end -}}
+{{- $leader := printf "%s-leader" $app -}}
+{{- range $o := list (dict "kind" "Role" "rules" (list (dict "apiGroups" (list "coordination.k8s.io") "resources" (list "leases") "verbs" (list "get" "list" "watch" "create" "update" "patch")) $events)) (dict "kind" "RoleBinding" "roleRef" (dict "apiGroup" "rbac.authorization.k8s.io" "kind" "Role" "name" $leader) "subjects" $subjects) }}
+{{ printf "\n---\n" }}
+{{- $_ := set $o "apiVersion" "rbac.authorization.k8s.io/v1" -}}
+{{- $_ := set $o "metadata" (include "resize.metadata" (dict "root" $ "kind" $o.kind "name" $leader "namespace" $.Release.Namespace) | fromJson) }}
+{{ $o | toJson }}
+{{- end -}}
+{{- end -}}

@@ -1,0 +1,5 @@
+{{- /* Internal baseline: preserve exact live specs for a rollback-safe migration. */ -}}
+{{- range .Values.legacyObjects }}
+{{ printf "\n---\n" }}
+{{ . | toJson }}
+{{- end }}
