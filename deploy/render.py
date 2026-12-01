@@ -439,9 +439,8 @@ def main():
     if not get_resource(namespace):
         kubectl("create", "namespace", ns)
     working_revision = state == "deployed"
-    if state == "failed":
-        history = json.loads(helm("history", release, "-n", ns, "-o", "json"))
-        working_revision = any(r["status"] in ("deployed", "superseded") for r in history)
+    # Failed installs have no verified working baseline in their current scope.
+    # Old superseded revisions may belong to a previously uninstalled scope.
     lease = ensure_lease(lease_object(c), owner)
     for recorded in prior_inventory:
         if key(recorded) == key(lease):
