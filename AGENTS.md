@@ -33,7 +33,9 @@
   filesystem evidence followed by a successfully persisted cooldown timestamp.
 - Native mode uses verified kubelet HTTPS with nodes/stats GET, never nodes/proxy.
   Join current Pod/PV/PVC UIDs; require Pod creation strictly after PVC creation.
-  Retain native measurement times and require every active mount source.
+  Require Pod start strictly after PV creation; compare complete mount sets
+  again at collection completion. Retain native measurement times and require
+  every active mount source. Never discard known pending growth on source changes.
 - In Prometheus mode, pair metrics by full source labels, require valid original scrape timestamps,
   and fail closed on missing/stale/conflicting/malformed observations.
 - A scrape timestamp does not identify the CSI measurement. Historical series

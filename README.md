@@ -232,7 +232,9 @@ sealos run <storage-autoresize-controller-cluster:tag> --env METRICS_SOURCE=kube
 
 Never disable TLS verification. Kubelet token authentication and Webhook
 authorization must be enabled, and controller Pods must reach kubelet HTTPS.
-The CA ConfigMap remains user-owned and survives uninstall. CA changes require a
+A valid cluster or explicit kubelet CA bundle is mandatory; missing roots cause
+startup to fail, rather than using system Web PKI trust. The CA ConfigMap remains
+user-owned and survives uninstall. CA changes require a
 controller rollout; ServiceAccount token rotation is handled by client-go.
 
 Native mode requires current Running Pods using direct PVC volumes. It checks
@@ -240,7 +242,10 @@ Pod UID, volume name, PVC reference, bound PV ClaimRef UID and original measurem
 time. Unmounted volumes, unsupported CSI statistics, missing sources or stale
 measurements wait without expansion. **A consumer Pod must be created strictly
 after its PVC; equal second-resolution timestamps cannot prove mount identity.**
-If that boundary is hit, recreate the consumer Pod after the PVC exists; the
+The Pod must also start strictly after the bound PV was created, protecting
+against forced PV replacement while preserving delayed provisioning. Equal
+second-resolution startup/PV times are likewise treated as ambiguous.
+If either boundary is hit, recreate the consumer Pod after the PVC/PV exists; the
 controller never restarts user Pods. Generic ephemeral volumes and Block mode are
 not native auto-resize targets. CSI-internal statistics cache age cannot be
 independently established beyond the kubelet's reported measurement time.

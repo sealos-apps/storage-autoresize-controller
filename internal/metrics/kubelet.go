@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,7 +19,10 @@ import (
 	"k8s.io/client-go/rest"
 )
 
-type kubeletHTTP struct{ dns, ip *http.Client }
+type kubeletHTTP struct {
+	dns, ip  *http.Client
+	identity string
+}
 
 // KubeletClient authenticates with Kubernetes credentials but independently
 // verifies kubelet serving certificates. It never uses the node proxy API.
@@ -38,22 +42,27 @@ func NewKubeletClient(config *rest.Config, caFile string, timeout time.Duration)
 	c.Transport = nil
 	c.Proxy = nil
 	if caFile != "" {
-		data, err := os.ReadFile(caFile)
+		c.CAFile = caFile
+		c.CAData = nil
+	}
+	data := c.CAData
+	if len(data) == 0 && c.CAFile != "" {
+		var err error
+		data, err = os.ReadFile(c.CAFile)
 		if err != nil {
 			return nil, fmt.Errorf("read kubelet CA bundle failed")
 		}
-		roots := x509.NewCertPool()
-		if !roots.AppendCertsFromPEM(data) {
-			return nil, fmt.Errorf("invalid kubelet CA bundle")
-		}
-		c.CAFile = ""
-		c.CAData = data
 	}
+	roots := x509.NewCertPool()
+	if len(data) == 0 || !roots.AppendCertsFromPEM(data) {
+		return nil, fmt.Errorf("a valid cluster or explicit kubelet CA bundle is required")
+	}
+	c.CAFile = ""
+	c.CAData = data
+
 	return &KubeletClient{config: c, clients: map[string]kubeletHTTP{}}, nil
 }
-func (c *KubeletClient) Summary(ctx context.Context, node *core.Node) (data []byte, err error) {
-	finish := observability.Operation(ctx, "kubelet_summary")
-	defer func() { finish(err) }()
+func kubeletEndpoint(node *core.Node) (string, error) {
 	address := ""
 	for _, a := range node.Status.Addresses {
 		if a.Type == core.NodeInternalIP && net.ParseIP(a.Address) != nil {
@@ -63,13 +72,26 @@ func (c *KubeletClient) Summary(ctx context.Context, node *core.Node) (data []by
 	}
 	port := node.Status.DaemonEndpoints.KubeletEndpoint.Port
 	if address == "" || port <= 0 || port > 65535 || node.Name == "" {
-		return nil, fmt.Errorf("node has no valid internal kubelet endpoint")
+		return "", fmt.Errorf("node has no valid internal kubelet endpoint")
 	}
-	endpoint := "https://" + net.JoinHostPort(address, strconv.Itoa(int(port)))
+	return "https://" + net.JoinHostPort(address, strconv.Itoa(int(port))), nil
+}
+func (c *KubeletClient) Summary(ctx context.Context, node *core.Node) (data []byte, err error) {
+	finish := observability.Operation(ctx, "kubelet_summary")
+	defer func() { finish(err) }()
+	endpoint, err := kubeletEndpoint(node)
+	if err != nil {
+		return nil, err
+	}
+	address, _, _ := net.SplitHostPort(strings.TrimPrefix(endpoint, "https://"))
 	key := string(node.UID) + "/" + node.Name + "/" + endpoint
 	c.mu.Lock()
-	h, ok := c.clients[key]
-	if !ok {
+	h, ok := c.clients[node.Name]
+	if !ok || h.identity != key {
+		if ok {
+			h.dns.CloseIdleConnections()
+			h.ip.CloseIdleConnections()
+		}
 		cfg := rest.CopyConfig(c.config)
 		cfg.Host = endpoint
 		cfg.ServerName = node.Name
@@ -86,15 +108,15 @@ func (c *KubeletClient) Summary(ctx context.Context, node *core.Node) (data []by
 		}
 		dns.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		ip.CheckRedirect = dns.CheckRedirect
-		h = kubeletHTTP{dns: dns, ip: ip}
-		if len(c.clients) >= 10000 {
+		h = kubeletHTTP{dns: dns, ip: ip, identity: key}
+		if len(c.clients) >= 256 {
 			for _, old := range c.clients {
 				old.dns.CloseIdleConnections()
 				old.ip.CloseIdleConnections()
 			}
 			c.clients = map[string]kubeletHTTP{}
 		}
-		c.clients[key] = h
+		c.clients[node.Name] = h
 	}
 	c.mu.Unlock()
 	request := func(h *http.Client) (*http.Response, error) {

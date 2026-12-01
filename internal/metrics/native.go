@@ -39,49 +39,97 @@ type nativeSummary struct {
 	} `json:"pods"`
 }
 type nativeEntry struct {
-	at      time.Time
-	summary nativeSummary
+	at       time.Time
+	identity string
+	bytes    int
+	summary  nativeSummary
 }
 
-// NativeProvider joins node statistics to current Kubernetes identities. Node
-// summaries are shared across reconciles; expired or failed data is never served.
+// NativeProvider joins current Kubernetes identities and shares bounded node
+// snapshots. Cache size is limited to 64 nodes and 32MiB of source JSON.
 type NativeProvider struct {
 	Reader               client.Reader
 	Client               SummaryReader
 	TTL, MaxAge, MaxSkew time.Duration
 	mu                   sync.Mutex
 	cache                map[string]nativeEntry
+	cacheBytes           int
 }
 
+func (p *NativeProvider) evict(key string) {
+	p.cacheBytes -= p.cache[key].bytes
+	delete(p.cache, key)
+}
 func (p *NativeProvider) summary(ctx context.Context, node *core.Node) (nativeSummary, error) {
-	endpoint, _ := json.Marshal(node.Status)
-	key := string(node.UID) + "/" + node.Name + fmt.Sprintf("/%x", sha256.Sum256(endpoint))
+	endpoint, err := kubeletEndpoint(node)
+	if err != nil {
+		return nativeSummary{}, err
+	}
+	identity := string(node.UID) + "/" + endpoint
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.cache[key]; ok && time.Since(e.at) < p.TTL {
-		return e.summary, nil
+	for key, e := range p.cache {
+		if time.Since(e.at) >= p.TTL {
+			p.evict(key)
+		}
 	}
-	delete(p.cache, key)
+	if e, ok := p.cache[node.Name]; ok {
+		if e.identity == identity {
+			return e.summary, nil
+		}
+		p.evict(node.Name)
+	}
 	b, err := p.Client.Summary(ctx, node)
 	if err != nil {
 		return nativeSummary{}, err
 	}
 	var s nativeSummary
-	if json.Unmarshal(b, &s) != nil || s.Node.Name != node.Name {
+	if len(b) > 16<<20 || json.Unmarshal(b, &s) != nil || s.Node.Name != node.Name {
 		return s, fmt.Errorf("invalid kubelet summary identity or payload")
 	}
-	if len(p.cache) >= 10000 {
-		p.cache = nil
+	for len(p.cache) >= 64 || p.cacheBytes+len(b) > 32<<20 {
+		key := ""
+		var oldest time.Time
+		for k, e := range p.cache {
+			if key == "" || e.at.Before(oldest) {
+				key = k
+				oldest = e.at
+			}
+		}
+		p.evict(key)
 	}
 	if p.cache == nil {
 		p.cache = map[string]nativeEntry{}
 	}
-	p.cache[key] = nativeEntry{at: time.Now(), summary: s}
+	p.cache[node.Name] = nativeEntry{at: time.Now(), identity: identity, bytes: len(b), summary: s}
+	p.cacheBytes += len(b)
 	return s, nil
+}
+func mounts(pod *core.Pod, pvc *core.PersistentVolumeClaim) []string {
+	if pod.Status.Phase != core.PodRunning || !pod.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	var names []string
+	for _, v := range pod.Spec.Volumes {
+		if v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == pvc.Name {
+			names = append(names, v.Name)
+		}
+	}
+	return names
+}
+func mountSet(pods *core.PodList, pvc *core.PersistentVolumeClaim) string {
+	var keys []string
+	for _, pod := range pods.Items {
+		for _, name := range mounts(&pod, pvc) {
+			keys = append(keys, fmt.Sprintf("%s/%s/%s/%s/%s/%s/%s", pod.Namespace, pod.Name, pod.UID, pod.Spec.NodeName, pod.CreationTimestamp.UTC().Format(time.RFC3339Nano), pod.Status.StartTime, name))
+		}
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, "\n")
 }
 func binding(pv *core.PersistentVolume, pvc *core.PersistentVolumeClaim) bool {
 	r := pv.Spec.ClaimRef
-	return pv.UID != "" && r != nil && r.UID == pvc.UID && r.Name == pvc.Name && r.Namespace == pvc.Namespace
+	return pv.UID != "" && !pv.CreationTimestamp.IsZero() && pv.DeletionTimestamp.IsZero() && r != nil && r.UID == pvc.UID && r.Name == pvc.Name && r.Namespace == pvc.Namespace
 }
 func (p *NativeProvider) Volume(ctx context.Context, pvc *core.PersistentVolumeClaim, inodes bool) (out Volume, err error) {
 	finish := observability.Operation(ctx, "native_volume_stats")
@@ -100,20 +148,11 @@ func (p *NativeProvider) Volume(ctx context.Context, pvc *core.PersistentVolumeC
 	if err := p.Reader.List(ctx, pods, client.InNamespace(pvc.Namespace)); err != nil {
 		return out, fmt.Errorf("list PVC namespace Pods failed")
 	}
-	now := time.Now()
 	var keys []string
 	var maxCap int64
 	var latest time.Time
 	for _, pod := range pods.Items {
-		if pod.Status.Phase != core.PodRunning || !pod.DeletionTimestamp.IsZero() {
-			continue
-		}
-		var mounts []string
-		for _, v := range pod.Spec.Volumes {
-			if v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == pvc.Name {
-				mounts = append(mounts, v.Name)
-			}
-		}
+		mounts := mounts(&pod, pvc)
 		if len(mounts) == 0 {
 			continue
 		}
@@ -121,6 +160,11 @@ func (p *NativeProvider) Volume(ctx context.Context, pvc *core.PersistentVolumeC
 		// replacement claim cannot prove its mount identity, even with fresh stats.
 		if pod.UID == "" || !pod.CreationTimestamp.After(pvc.CreationTimestamp.Time) {
 			return out, fmt.Errorf("mount identity ambiguous: recreate consumer Pod after PVC creation")
+		}
+		// Delayed provisioning creates the PV after Pod creation, but before the
+		// Pod starts. Never attribute an older running mount to a replacement PV.
+		if pod.Status.StartTime == nil || !pod.Status.StartTime.After(pv.CreationTimestamp.Time) {
+			return out, fmt.Errorf("mount identity ambiguous: consumer must start after bound PV creation")
 		}
 		node := &core.Node{}
 		if pod.Spec.NodeName == "" || p.Reader.Get(ctx, client.ObjectKey{Name: pod.Spec.NodeName}, node) != nil || node.UID == "" {
@@ -142,7 +186,7 @@ func (p *NativeProvider) Volume(ctx context.Context, pvc *core.PersistentVolumeC
 						continue
 					}
 					count++
-					if v.PVC == nil || v.PVC.Namespace != pvc.Namespace || v.PVC.Name != pvc.Name || v.Time.IsZero() || v.Time.Before(&pod.CreationTimestamp) || v.Time.Before(&pvc.CreationTimestamp) || now.Sub(v.Time.Time) > p.MaxAge || v.Time.After(now.Add(5*time.Second)) {
+					if v.PVC == nil || v.PVC.Namespace != pvc.Namespace || v.PVC.Name != pvc.Name || v.Time.IsZero() || v.Time.Before(&pod.CreationTimestamp) || v.Time.Before(&pvc.CreationTimestamp) {
 						return out, fmt.Errorf("missing, stale or mismatched native volume statistics")
 					}
 					if v.Capacity == nil || v.Available == nil || *v.Capacity == 0 || *v.Capacity > math.MaxInt64 || *v.Available > *v.Capacity {
@@ -174,21 +218,29 @@ func (p *NativeProvider) Volume(ctx context.Context, pvc *core.PersistentVolumeC
 				latest = src.At
 			}
 		}
-		fresh := &core.Pod{}
-		if p.Reader.Get(ctx, client.ObjectKeyFromObject(&pod), fresh) != nil || fresh.UID != pod.UID || fresh.Spec.NodeName != pod.Spec.NodeName || !fresh.DeletionTimestamp.IsZero() || fresh.Status.Phase != core.PodRunning {
-			return Volume{}, fmt.Errorf("consumer Pod changed during collection")
-		}
+
 	}
 	if len(out.Sources) == 0 {
 		return out, fmt.Errorf("no running Pod with an unambiguous current PVC mount")
 	}
-	if maxCap-out.Capacity > maxCap/100 || latest.Sub(out.At) > p.MaxSkew {
-		return Volume{}, fmt.Errorf("inconsistent native mount statistics")
+	current := &core.PodList{}
+	if p.Reader.List(ctx, current, client.InNamespace(pvc.Namespace)) != nil || mountSet(current, pvc) != mountSet(pods, pvc) {
+		return Volume{}, fmt.Errorf("consumer mount set changed during collection")
 	}
+
 	fresh := &core.PersistentVolumeClaim{}
 	freshPV := &core.PersistentVolume{}
 	if p.Reader.Get(ctx, client.ObjectKeyFromObject(pvc), fresh) != nil || fresh.UID != pvc.UID || fresh.Spec.VolumeName != pvc.Spec.VolumeName || !fresh.DeletionTimestamp.IsZero() || p.Reader.Get(ctx, client.ObjectKeyFromObject(pv), freshPV) != nil || freshPV.UID != pv.UID || !binding(freshPV, fresh) {
 		return Volume{}, fmt.Errorf("PVC or PV identity changed during collection")
+	}
+	now := time.Now()
+	for _, src := range out.Sources {
+		if now.Sub(src.At) > p.MaxAge || src.At.After(now.Add(5*time.Second)) {
+			return Volume{}, fmt.Errorf("stale or future native measurement at collection completion")
+		}
+	}
+	if maxCap-out.Capacity > maxCap/100 || latest.Sub(out.At) > p.MaxSkew {
+		return Volume{}, fmt.Errorf("inconsistent native mount statistics")
 	}
 	sort.Strings(keys)
 	out.SourceID = fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(keys, "\n"))))

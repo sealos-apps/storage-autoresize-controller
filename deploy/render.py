@@ -43,6 +43,15 @@ def merge_settings(c, updates):
             c.pop(key, None)
     c.update(updates)
 
+def recorded_settings(existing):
+    c = json.loads(existing["data"]["config.json"])
+    a = existing["metadata"].get("annotations", {})
+    c["metricsSecret"] = a.get("resize.sealos.io/metrics-secret", "")
+    c["kubeletCAConfigMap"] = a.get("resize.sealos.io/kubelet-ca-configmap", "")
+    if c["kubeletCAConfigMap"] and c.get("kubeletCAFile") == "/etc/kubelet-ca/ca.crt":
+        c.pop("kubeletCAFile")
+    return c
+
 def render(settings, image):
     c = dict(DEFAULTS, **settings)
     mode = source(c)
@@ -163,9 +172,7 @@ def main():
     if args.action != "prepare":
         existing = json.loads(kubectl("get", "configmap", APP, "-n", ns, "--ignore-not-found", "-o", "json") or "null")
         if existing:
-            c.update(json.loads(existing["data"]["config.json"]))
-            c["metricsSecret"] = existing["metadata"].get("annotations", {}).get("resize.sealos.io/metrics-secret", "")
-            c["kubeletCAConfigMap"] = existing["metadata"].get("annotations", {}).get("resize.sealos.io/kubelet-ca-configmap", "")
+            c.update(recorded_settings(existing))
     if args.action == "uninstall":
         if not existing:
             raise ValueError("no recorded installation; refusing uninstall")

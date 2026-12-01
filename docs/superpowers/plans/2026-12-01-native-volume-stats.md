@@ -1,6 +1,6 @@
 # Native volume statistics implementation plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Deliver and verify a standalone native-statistics controller as a Sealos cluster image.
 
@@ -32,10 +32,10 @@
 
 **Interfaces:** NativeProvider implements Volume(context.Context,*core.PersistentVolumeClaim,bool)(Volume,error), consumes client.Reader and Summary(context.Context,*core.Node)([]byte,error). KubeletClient provides Summary with rest.Config credentials, CA, timeout and response limits. Config.Source() returns selected mode.
 
-- [ ] Write local TestNativeIdentityAndSamples, TestNativeCacheFailures and TestKubeletTransport; run to observe missing provider RED.
-- [ ] Implement exact spec identity checks, integer validation, full source aggregation, bounded per-node cache and verified authenticated transport.
-- [ ] Write mode/default/rejection tests RED; implement config and main wiring; run go test ./... and go test -race ./... GREEN.
-- [ ] Commit explicit production files with verification trailers, excluding tests.
+- [x] Write local TestNativeIdentityAndSamples, TestNativeCacheFailures and TestKubeletTransport; run to observe missing provider RED.
+- [x] Implement exact spec identity checks, integer validation, full source aggregation, bounded per-node cache and verified authenticated transport.
+- [x] Write mode/default/rejection tests RED; implement config and main wiring; run go test ./... and go test -race ./... GREEN.
+- [x] Commit explicit production files with verification trailers, excluding tests.
 
 ### Task 2: Installer and documented native mode
 
@@ -43,9 +43,9 @@
 
 **Interfaces:** Native runtime fields from Task 1; kubeletCAConfigMap mounts ca.crt at /etc/kubelet-ca/ca.crt. METRICS_SOURCE and KUBELET_CA_CONFIGMAP environment overrides.
 
-- [ ] Add executable render tests asserting restricted Pods, Node/PV/stats permissions, no proxy, custom CA mount/preservation, no native URL prerequisite; observe RED.
-- [ ] Implement native defaults, backwards-compatible URL selection and conditional RBAC; update README with certificate and CSI prerequisites.
-- [ ] Run make verify, make deploy-verify, shellcheck, actionlint and git diff --check GREEN; commit explicit production/docs files.
+- [x] Add executable render tests asserting restricted Pods, Node/PV/stats permissions, no proxy, custom CA mount/preservation, no native URL prerequisite; observe RED.
+- [x] Implement native defaults, backwards-compatible URL selection and conditional RBAC; update README with certificate and CSI prerequisites.
+- [x] Run make verify, make deploy-verify, shellcheck, actionlint and git diff --check GREEN; commit explicit production/docs files.
 
 ### Task 3: Expanded boundary regression
 
@@ -53,8 +53,8 @@
 
 **Interfaces:** Existing policy/quota/state/metrics APIs; NativeProvider from Task 1.
 
-- [ ] Isolate zero-duration and quota synchronization cases; add numeric limits, applicability, timestamp/skew/range/multi-source, state recovery, API faults and TLS/auth negative matrices.
-- [ ] Execute full local suites and race checks; for defects use RED-to-GREEN focused tests then rerun suite; record commands/results and commit any minimal fixes.
+- [x] Isolate zero-duration and quota synchronization cases; add numeric limits, applicability, timestamp/skew/range/multi-source, state recovery, API faults and TLS/auth negative matrices.
+- [x] Execute full local suites and race checks; for defects use RED-to-GREEN focused tests then rerun suite; record commands/results and commit any minimal fixes.
 
 ### Task 4: Cluster-image build, live acceptance and review
 
