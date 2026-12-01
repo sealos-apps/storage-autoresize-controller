@@ -233,11 +233,14 @@ def release_state(ns, release):
     return releases[0]["status"] if releases else None
 
 
-def upgrade(values, ns, release, files=(), overrides=None, initial=False):
+def upgrade(values, ns, release, files=(), overrides=None, initial=False, replace=False):
     with values_args(values, files, overrides) as args:
-        print("Helm upgrade --install " + release + " in " + ns, flush=True)
-        helm("upgrade", "--install", release, str(Path(__file__).resolve().parent / "charts" / APP),
-             "--namespace", ns, "--create-namespace", "--reset-values", *args, *upgrade_flags(initial))
+        chart = str(Path(__file__).resolve().parent / "charts" / APP)
+        # Helm 3.16 upgrade --install checks unsorted history when deciding
+        # whether a retained uninstalled release needs --replace (v10 vs v9).
+        command = ["install", release, chart, "--replace"] if replace else ["upgrade", "--install", release, chart, "--reset-values"]
+        print("Helm " + " ".join(command[:2]) + " in " + ns, flush=True)
+        helm(*command, "--namespace", ns, "--create-namespace", *args, *upgrade_flags(initial))
 
 
 def preflight(c, resources, ns, release, owner):
@@ -461,7 +464,7 @@ def main():
                 patch_metadata(obj, labels={"app.kubernetes.io/managed-by": "Helm"}, annotations={"meta.helm.sh/release-name": release, "meta.helm.sh/release-namespace": ns, "helm.sh/resource-policy": "keep"})
             upgrade({"legacyObjects": baseline, "protectedResources": True}, ns, release, initial=True)
             working_revision = True
-        upgrade(values, ns, release, files, overrides, initial=not working_revision)
+        upgrade(values, ns, release, files, overrides, initial=not working_revision, replace=state == "uninstalled")
     finally:
         # Helm may have rolled back. Inspect actual objects, never desired UIDs.
         original_error = sys.exc_info()[0]

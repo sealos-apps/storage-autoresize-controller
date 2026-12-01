@@ -262,7 +262,9 @@ settings from the previous provider and establishes a fresh source baseline.
 
 The image contains the exact runtime image cache, a native Helm chart and the
 standalone installation entrypoint. `sealos run` invokes `helm upgrade --install`
-using the embedded chart; no online chart repository or chart dependency is needed.
+using the embedded chart; a retained uninstalled release uses explicit
+`helm install --replace` to avoid older Helm history-ordering bugs. No online
+chart repository or chart dependency is needed.
 The host needs Helm 3 or 4, `kubectl`, `bash`, and Python 3. It does not need Sealos
 Cloud scripts. Default installation namespace is `storage-autoresize-system`, with two
 replicas sharing one Lease. No StorageClass/PVC is enabled by installation.
